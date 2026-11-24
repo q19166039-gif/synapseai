@@ -1,7 +1,9 @@
 # syntax=docker/dockerfile:1
+# 构建阶段固定在 BUILDPLATFORM（CI 上为 amd64 原生执行），产物为平台无关的 JS；
+# 仅运行阶段使用目标平台镜像（linux/arm64），避免全程 QEMU 模拟导致构建超时。
 ARG NODE_VERSION=22
 
-FROM node:${NODE_VERSION}-alpine AS base
+FROM --platform=$BUILDPLATFORM node:${NODE_VERSION}-alpine AS base
 ENV PNPM_HOME=/pnpm PATH=/pnpm:$PATH
 RUN corepack enable && apk add --no-cache libc6-compat
 WORKDIR /app
