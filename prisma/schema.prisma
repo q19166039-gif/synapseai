@@ -1,0 +1,11 @@
+// 第一阶段：仅定义连接形态，不包含任何业务模型。
+// 业务表（users/sessions/posts/categories/tags/post_tags/audit_logs）将在后续阶段以迁移文件形式加入。
+
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider = "postgresql"
+  url      = env("DATABASE_URL")
+}
