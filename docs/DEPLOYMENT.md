@@ -5,7 +5,7 @@
 | 路径 | 职责 |
 |---|---|
 | `/home/ubuntu/synapseai` | Git 仓库镜像（只读拉取，不在此构建） |
-| `/opt/synapseai/compose` | 部署清单：`compose.yaml`（+ `Caddyfile`）、`.env`（600） |
+| `/opt/synapseai` | 部署清单根目录：`compose.yaml`、`Caddyfile`、`.env`（600）、`scripts/`（备份/恢复/回滚）、`data/`（postgres、caddy 持久化）、`backups/`、`logs/` |
 | `/opt/synapseai/data` | 持久化数据（postgres 卷、caddy 数据） |
 | `/opt/synapseai/backups` | 备份产物 |
 | `/opt/synapseai/scripts` | 备份/恢复/回滚脚本 |
