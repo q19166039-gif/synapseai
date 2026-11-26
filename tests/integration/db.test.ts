@@ -153,6 +153,18 @@ describe("约束", () => {
   });
 
   it("分类被文章引用时删除被拒绝（RESTRICT 保护）", async () => {
+    // 先建立真实引用，否则删除分类不会触发外键保护
+    await prisma.post.create({
+      data: {
+        slug: `${suffix}-restrict`,
+        title: "引用分类的文章",
+        content: "body",
+        status: "DRAFT",
+        authorId: ids.userId!,
+        categoryId: ids.categoryId!,
+      },
+    });
+    expect(await prisma.post.count({ where: { categoryId: ids.categoryId! } })).toBeGreaterThan(0);
     await expect(prisma.category.delete({ where: { id: ids.categoryId! } })).rejects.toMatchObject({
       code: "P2003",
     });
