@@ -425,6 +425,22 @@ jobs:
           ./scripts/recover.sh --dry-run --test-mode
           sha256sum state/release.json state/images.env state/deploy-state.json > /tmp/state-after.txt
           diff -u /tmp/state-before.txt /tmp/state-after.txt && echo "OK：dry-run 未改动 release/images.env/deploy-state"
+      - name: 场景 2c｜recover.sh 重建应用后状态仍与正式版本一致
+        run: |
+          set -euo pipefail
+          docker compose -f compose.prod.yaml --env-file .env --env-file state/images.env rm -f app
+          ./scripts/recover.sh --test-mode
+          python3 - <<'PY'
+          import json
+          st = json.load(open("state/deploy-state.json"))
+          rel = json.load(open("state/release.json"))
+          cur = rel["current"]
+          assert st["status"] == "SUCCESS", st
+          assert st["running"]["appIsTarget"] is True, st
+          assert st["target"]["app"]["digest"] == cur["digest"], (st, cur)
+          assert st["target"]["commit"] == cur["commit"], (st, cur)
+          print("OK：recover 重建后 target/digest/commit 与 release.json 一致")
+          PY
       - name: 场景 3｜错误镜像引用必须拒绝
         run: |
           set -euo pipefail
