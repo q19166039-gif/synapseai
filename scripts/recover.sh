@@ -59,13 +59,23 @@ fi
 
 FAIL_STAGE="starting"
 on_exit() {
-  local rc=$?
-  if [ "$rc" -ne 0 ]; then
-    MIGRATION_STATE="$(migration_state_summary 20 || printf 'unknown')"
-    set_state FAILED "${FAIL_STAGE:-unknown}" "恢复启动失败（exit=$rc，迁移状态=${MIGRATION_STATE}）"
-  fi
+  local rc="${1:-1}"
+  [ "$rc" -ne 0 ] || return 0
+  set +e
+  trap - EXIT
+  MIGRATION_STATE="unknown"
+  set_state FAILED "${FAIL_STAGE:-unknown}" "恢复启动失败（exit=$rc）" || warn "无法写入失败状态"
+  MIGRATION_STATE="$(migration_state_summary 20 2>/dev/null)" || MIGRATION_STATE="unknown"
+  set_state FAILED "${FAIL_STAGE:-unknown}" "恢复启动失败（exit=$rc，迁移状态=${MIGRATION_STATE}）" || warn "无法写入失败状态"
+  exit "$rc"
 }
-trap on_exit EXIT
+trap 'rc=$?; on_exit "$rc"' EXIT
+die() {
+  set +e
+  set_state FAILED "${FAIL_STAGE:-unknown}" "$*" >/dev/null 2>&1 || true
+  printf '[deploy] 错误: %s\n' "$*" >&2
+  exit 1
+}
 
 compose up -d --remove-orphans
 

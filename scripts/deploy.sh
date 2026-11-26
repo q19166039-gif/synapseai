@@ -141,11 +141,26 @@ FAIL_STAGE="validate"
 # 记录目标版本、实际运行版本与迁移状态；**不写 release.json / images.env**，
 # 未验收的镜像绝不会被记为正式成功版本（R19）
 on_exit() {
-  local rc=$?
-  if [ "$rc" -ne 0 ]; then
-    MIGRATION_STATE="$(migration_state_summary 20 || printf 'unknown')"
-    set_state FAILED "${FAIL_STAGE:-unknown}" "部署失败（exit=$rc，迁移状态=${MIGRATION_STATE}）"
-  fi
+  local rc="${1:-1}"
+  [ "$rc" -ne 0 ] || return 0
+  set +e
+  trap - EXIT
+  # 先落 FAILED（不依赖任何 docker/psql 探测），再补迁移状态：保证退出码非 0 时状态一定翻转
+  MIGRATION_STATE="unknown"
+  set_state FAILED "${FAIL_STAGE:-unknown}" "部署失败（exit=$rc）" || warn "无法写入失败状态"
+  MIGRATION_STATE="$(migration_state_summary 20 2>/dev/null)" || MIGRATION_STATE="unknown"
+  set_state FAILED "${FAIL_STAGE:-unknown}" "部署失败（exit=$rc，迁移状态=${MIGRATION_STATE}）" || warn "无法写入失败状态"
+  exit "$rc"
+}
+trap 'rc=$?; on_exit "$rc"' EXIT
+
+# 事务开始后，任何 die 都必须先把状态落 FAILED，再退出（避免只留下 MIGRATING 卡死）
+die() {
+  set +e
+  MIGRATION_STATE="unknown"
+  set_state FAILED "${FAIL_STAGE:-unknown}" "$*" >/dev/null 2>&1 || true
+  printf '[deploy] 错误: %s\n' "$*" >&2
+  exit 1
 }
 
 # --- 4. 数据库就绪 + 角色初始化（角色必须先于迁移存在，备份也依赖数据库在线）---
@@ -172,7 +187,10 @@ set_state MIGRATING "migrating" "执行数据库迁移：$MIGRATE_IMAGE"
 log "执行迁移: $MIGRATE_IMAGE"
 # 先确认数据库没有领先于本次目标版本的迁移，避免把旧 commit 部署到已升级的库
 assert_migration_history_not_ahead
-run_migrator "migrate deploy"
+if ! run_migrator "migrate deploy"; then
+  FAIL_STAGE="migrating"
+  die "数据库迁移失败（迁移镜像 ${MIGRATE_IMAGE}）；应用不会被替换"
+fi
 
 # 迁移后补逐表授权（roles.sql 幂等，建表后再次执行才生效）
 ./scripts/db-bootstrap-roles.sh

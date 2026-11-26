@@ -53,14 +53,27 @@ require_cmd docker curl python3 flock
 acquire_lock
 FAIL_STAGE="validate"
 on_exit() {
-  local rc=$?
+  local rc="${1:-1}"
+  [ "$rc" -ne 0 ] || return 0
   # dry-run 不得改动正式部署状态（R19）
-  if [ "$rc" -ne 0 ] && [ "$DRY_RUN" -eq 0 ]; then
-    MIGRATION_STATE="$(migration_state_summary 20 || printf 'unknown')"
-    set_state FAILED "${FAIL_STAGE:-unknown}" "回滚失败（exit=$rc，迁移状态=${MIGRATION_STATE}）"
-  fi
+  [ "$DRY_RUN" -eq 0 ] || return 0
+  set +e
+  trap - EXIT
+  MIGRATION_STATE="unknown"
+  set_state FAILED "${FAIL_STAGE:-unknown}" "回滚失败（exit=$rc）" || warn "无法写入失败状态"
+  MIGRATION_STATE="$(migration_state_summary 20 2>/dev/null)" || MIGRATION_STATE="unknown"
+  set_state FAILED "${FAIL_STAGE:-unknown}" "回滚失败（exit=$rc，迁移状态=${MIGRATION_STATE}）" || warn "无法写入失败状态"
+  exit "$rc"
 }
-trap on_exit EXIT
+trap 'rc=$?; on_exit "$rc"' EXIT
+# 事务开始后 die 也必须落 FAILED（dry-run 除外）
+die() {
+  if [ "$DRY_RUN" -eq 1 ]; then printf '[deploy] 错误: %s\n' "$*" >&2; exit 1; fi
+  set +e
+  set_state FAILED "${FAIL_STAGE:-unknown}" "$*" >/dev/null 2>&1 || true
+  printf '[deploy] 错误: %s\n' "$*" >&2
+  exit 1
+}
 
 # --- 目标版本（应用 + 迁移必须成对）---
 if [ -z "$IMAGE_REF" ]; then
