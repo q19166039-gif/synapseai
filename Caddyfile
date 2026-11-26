@@ -1,19 +1,37 @@
 {
 	auto_https off
+	servers {
+		# cloudflared 在本机回源，经 docker 端口发布后源地址为私有网段；
+		# 仅信任私有网段与回环，避免公网伪造 X-Forwarded-For 影响客户端 IP 判定（为后续认证做准备）
+		trusted_proxies static private_ranges 127.0.0.1/32
+	}
 }
 
 :8000 {
+	# 就绪检查仅限内部：公网入口直接 404，避免暴露数据库状态
+	@readyz path /api/readyz /api/readyz/*
+	respond @readyz 404
+
 	encode zstd gzip
+
 	reverse_proxy app:3000 {
 		health_uri /api/healthz
 		health_interval 10s
 		health_timeout 3s
+		# 保留上游带来的 X-Forwarded-For / X-Forwarded-Proto，供后续认证判断安全来源
+		header_up X-Forwarded-Host {host}
 	}
+
 	header {
 		-Server
 		X-Content-Type-Options nosniff
+		X-Frame-Options DENY
 		Referrer-Policy strict-origin-when-cross-origin
 	}
+
+	# 日志安全说明：console 格式只记录时间/级别/方法/URI/状态/耗时/客户端 IP，
+	# 不记录请求头，因此不会写入 Cookie 或 Authorization。若将来改为 json 并开启
+	# request>headers 字段，必须先加 filter 删除 Cookie / Authorization / X-Api-Key。
 	log {
 		output stdout
 		format console
