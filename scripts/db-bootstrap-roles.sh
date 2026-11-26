@@ -2,11 +2,16 @@
 # 数据库角色初始化（一次性，可重复执行）
 #
 #   创建/更新 synapseai_migrator（DDL）与 synapseai_app（仅 DML）两个账户，
-#   并把 public schema 的结构修改权限从 PUBLIC / app 账户收回。
+#   逐表授权，并用 REVOKE 收回历史多余权限（见 scripts/postgres/roles.sql）。
 #
 # 需要 .env 中具备：
 #   POSTGRES_USER / POSTGRES_DB（超级用户，仅用于本脚本登录）
 #   APP_DB_PASSWORD / MIGRATOR_DB_PASSWORD（两个业务账户的口令）
+#
+# R12：口令不得进入宿主机进程参数 / 日志 / shell trace。
+#   这里把 \set 与 SQL 一起写进 600 权限的临时文件，通过标准输入送入容器内 psql；
+#   超级用户口令完全不使用（官方 postgres 镜像对本地 socket 是 trust 认证），
+#   因此 `docker compose exec` 的参数里不出现任何口令。
 set -euo pipefail
 cd "$(dirname "$0")/.."
 # shellcheck source=scripts/lib.sh
@@ -15,27 +20,41 @@ cd "$(dirname "$0")/.."
 [ -f "$ENV_FILE" ] || die "缺少 $ENV_FILE"
 require_cmd docker
 
-# 从 .env 读取（不 export 到全局，避免污染后续命令）
-POSTGRES_USER="$(grep -E '^POSTGRES_USER=' "$ENV_FILE" | tail -n1 | cut -d= -f2-)"
-POSTGRES_DB="$(grep -E '^POSTGRES_DB=' "$ENV_FILE" | tail -n1 | cut -d= -f2-)"
-POSTGRES_PASSWORD="$(grep -E '^POSTGRES_PASSWORD=' "$ENV_FILE" | tail -n1 | cut -d= -f2-)"
-APP_DB_PASSWORD="$(grep -E '^APP_DB_PASSWORD=' "$ENV_FILE" | tail -n1 | cut -d= -f2-)"
-MIGRATOR_DB_PASSWORD="$(grep -E '^MIGRATOR_DB_PASSWORD=' "$ENV_FILE" | tail -n1 | cut -d= -f2-)"
+read_env() { # $1=key
+  grep -E "^$1=" "$ENV_FILE" | tail -n1 | cut -d= -f2-
+}
+
+POSTGRES_USER="$(read_env POSTGRES_USER)"
+POSTGRES_DB="$(read_env POSTGRES_DB)"
+APP_DB_PASSWORD="$(read_env APP_DB_PASSWORD)"
+MIGRATOR_DB_PASSWORD="$(read_env MIGRATOR_DB_PASSWORD)"
 
 [ -n "$POSTGRES_USER" ] || die ".env 缺少 POSTGRES_USER"
 [ -n "$POSTGRES_DB" ] || die ".env 缺少 POSTGRES_DB"
 [ -n "$APP_DB_PASSWORD" ] || die ".env 缺少 APP_DB_PASSWORD"
 [ -n "$MIGRATOR_DB_PASSWORD" ] || die ".env 缺少 MIGRATOR_DB_PASSWORD"
 
-log "初始化数据库角色（幂等）"
+log "初始化数据库角色（幂等，逐表授权）"
 
-# 口令通过容器内环境变量传入，不出现在宿主机进程参数里
-compose exec -T \
-  -e PGPASSWORD="$POSTGRES_PASSWORD" \
-  -e APP_DB_PASSWORD="$APP_DB_PASSWORD" \
-  -e MIGRATOR_DB_PASSWORD="$MIGRATOR_DB_PASSWORD" \
-  postgres sh -c 'psql -v ON_ERROR_STOP=1 -U "$POSTGRES_USER" -d "$POSTGRES_DB" \
-      -v app_password="$APP_DB_PASSWORD" \
-      -v migrator_password="$MIGRATOR_DB_PASSWORD" -f -' < scripts/postgres/roles.sql
+TMP_SQL="$(mktemp)"
+chmod 600 "$TMP_SQL"
+cleanup() { rm -f "$TMP_SQL"; }
+trap cleanup EXIT INT TERM
 
-log "角色初始化完成：synapseai_migrator（DDL）/ synapseai_app（仅 DML）"
+# 单引号转义，避免口令里的引号破坏 SQL
+sql_quote() { printf "%s" "$1" | sed "s/'/''/g"; }
+
+{
+  printf "\\set app_password '%s'\n" "$(sql_quote "$APP_DB_PASSWORD")"
+  printf "\\set migrator_password '%s'\n" "$(sql_quote "$MIGRATOR_DB_PASSWORD")"
+  cat scripts/postgres/roles.sql
+} > "$TMP_SQL"
+
+# 口令随 SQL 从标准输入进入容器，不在 exec 参数里；本地 socket 由镜像默认 trust 认证
+compose exec -T postgres psql \
+  -v ON_ERROR_STOP=1 \
+  -U "$POSTGRES_USER" \
+  -d "$POSTGRES_DB" \
+  -f - < "$TMP_SQL"
+
+log "角色初始化完成：synapseai_migrator（DDL）/ synapseai_app（业务表 DML + 审计仅追加）"

@@ -1,0 +1,102 @@
+/**
+ * 数据库权限分离验证（R08 / R09）
+ *
+ * 以**应用账户**（synapseai_app）通过真实 Prisma Client 跑业务 CRUD，并验证
+ * 越权操作全部被数据库拒绝：
+ *   - 业务表 CRUD 可用、事务可用
+ *   - audit_logs 可追加、不可 UPDATE / DELETE / TRUNCATE
+ *   - _prisma_migrations 不可读、不可写
+ *   - 无 DDL 权限（CREATE TABLE 被拒）
+ *
+ * 需要 DATABASE_URL 指向应用账户；迁移账户的 DDL/迁移验证由 CI job 用 psql 完成。
+ */
+import { PrismaClient } from "../src/generated/prisma/client";
+import { PrismaPg } from "@prisma/adapter-pg";
+
+const connectionString = process.env.DATABASE_URL;
+if (!connectionString) {
+  console.error("FAIL 未设置 DATABASE_URL（应用账户连接串）");
+  process.exit(1);
+}
+
+const prisma = new PrismaClient({
+  adapter: new PrismaPg({ connectionString, max: 2, connectionTimeoutMillis: 5000 }),
+});
+
+const suffix = `rolescheck-${Date.now()}`;
+const failures: string[] = [];
+let passed = 0;
+
+function ok(name: string, detail = "") {
+  passed += 1;
+  console.log(`PASS ${name}${detail ? ` :: ${detail}` : ""}`);
+}
+function bad(name: string, error: unknown) {
+  failures.push(name);
+  console.log(`FAIL ${name} :: ${error instanceof Error ? error.message : String(error)}`);
+}
+async function expectDenied(name: string, fn: () => Promise<unknown>) {
+  try {
+    await fn();
+    bad(name, "操作竟然成功，权限未被收敛");
+  } catch (error) {
+    const message = String((error as Error)?.message ?? error);
+    if (/permission denied|must be owner|拒绝/.test(message)) ok(name, "permission denied");
+    else bad(name, `非预期错误：${message.slice(0, 120)}`);
+  }
+}
+
+async function main() {
+  const user = await prisma.user.create({
+    data: { email: `${suffix}@example.com`, name: "权限校验", role: "AUTHOR" },
+    select: { id: true },
+  });
+  await prisma.user.update({ where: { id: user.id }, data: { name: "权限校验2" } });
+  const post = await prisma.post.create({
+    data: { slug: `${suffix}-post`, title: "权限校验", content: "body", authorId: user.id, status: "DRAFT" },
+    select: { id: true },
+  });
+  const tag = await prisma.tag.create({ data: { slug: `${suffix}-tag`, name: "tag" }, select: { id: true } });
+  await prisma.postTag.create({ data: { postId: post.id, tagId: tag.id } });
+  const counted = await prisma.post.count({ where: { authorId: user.id } });
+  ok("业务表 CRUD（用户/文章/标签/关联）", `posts=${counted}`);
+
+  await prisma.$transaction(async (tx) => {
+    await tx.post.update({ where: { id: post.id }, data: { title: "事务内更新" } });
+  });
+  ok("业务表事务可用");
+
+  await prisma.auditLog.create({
+    data: { actorId: user.id, action: "roles.check", resourceType: "post", resourceId: post.id },
+    select: { id: true },
+  });
+  ok("审计表可追加");
+
+  await expectDenied("审计表不可 UPDATE", () =>
+    prisma.auditLog.updateMany({ where: { actorId: user.id }, data: { action: "tampered" } }),
+  );
+  await expectDenied("审计表不可 DELETE", () => prisma.auditLog.deleteMany({ where: { actorId: user.id } }));
+  await expectDenied("审计表不可 TRUNCATE", () => prisma.$executeRawUnsafe("TRUNCATE TABLE audit_logs"));
+  await expectDenied("迁移记录不可读", () => prisma.$queryRawUnsafe("SELECT count(*) FROM _prisma_migrations"));
+  await expectDenied("无 DDL 权限", () => prisma.$executeRawUnsafe("CREATE TABLE should_not_exist(id int)"));
+
+  await prisma.postTag.deleteMany({ where: { postId: post.id } });
+  await prisma.post.delete({ where: { id: post.id } });
+  await prisma.user.delete({ where: { id: user.id } });
+  await prisma.tag.delete({ where: { id: tag.id } });
+  ok("清理检查数据");
+}
+
+async function run() {
+  try {
+    await main();
+  } catch (error) {
+    bad("检查流程异常", error);
+  } finally {
+    await prisma.$disconnect().catch(() => {});
+  }
+  console.log(`通过 ${passed} 项，失败 ${failures.length} 项`);
+  if (failures.length > 0) process.exit(1);
+}
+
+void run();

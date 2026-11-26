@@ -30,6 +30,10 @@ function createClient(): PrismaClient {
     max: 5,
     connectionTimeoutMillis: 5000,
     idleTimeoutMillis: 30_000,
+    // 驱动层超时：Promise.race 只能放弃等待，不能取消已发出的查询；
+    // 这里让 PostgreSQL / pg 客户端真正中断长查询，避免连接池被积压查询占满
+    statement_timeout: 5000,
+    query_timeout: 5000,
   });
 
   return new PrismaClient({

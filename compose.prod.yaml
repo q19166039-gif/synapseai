@@ -90,7 +90,8 @@ services:
     restart: "no"
     environment:
       NODE_ENV: production
-      DATABASE_URL: ${MIGRATION_DATABASE_URL:-${DATABASE_URL:?set in .env}}
+      # R11：生产迁移必须使用独立迁移账户连接串，禁止回退到应用账户
+      DATABASE_URL: ${MIGRATION_DATABASE_URL:?生产必须显式配置 MIGRATION_DATABASE_URL（迁移账户连接串）}
     depends_on:
       postgres:
         condition: service_healthy

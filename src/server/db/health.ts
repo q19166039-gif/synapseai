@@ -1,43 +1,75 @@
 import { getPrisma } from "./client";
 
 /**
- * 数据库就绪检查（R04）
+ * 数据库就绪检查（R04 + 健康检查补充整改）
  *
- * 与 /api/healthz（仅进程存活）区分：这里通过 Prisma driver adapter 执行真实
- * `SELECT 1`，同时验证「连接建立 + 凭据认证 + 查询执行」三件事。
- * 使用 ORM 而不是裸 socket，是为了确保就绪检查覆盖真正对外提供数据的那条链路。
+ * 两层检查：
+ *   1. 连通性：SELECT 1，验证「连接建立 + 凭据认证 + 查询执行」
+ *   2. 业务 schema：确认迁移已应用且七张业务表可访问
+ *      —— 数据库可连接但表不存在时，部署阶段不能算成功
  *
- * 失败（凭据错误 / 数据库不可达 / 查询错误 / 超时）统一返回 ok=false，
- * 由路由层转成 503；响应体不包含连接串、SQL 或异常堆栈。
+ * 超时：Promise.race 只限制"等待时间"，不会取消已发出的查询。真正的取消依赖
+ * 驱动层 query_timeout / statement_timeout（见 client.ts），避免连接池被积压查询耗尽。
+ *
+ * 失败统一返回 ok=false，由路由转 503；响应体不含连接串、SQL 或异常堆栈。
  */
 const DEFAULT_TIMEOUT_MS = 3000;
 
 export interface DatabaseHealth {
   ok: boolean;
   latencyMs: number;
+  schemaReady: boolean;
 }
 
 export async function checkDatabase(timeoutMs = DEFAULT_TIMEOUT_MS): Promise<DatabaseHealth> {
   const startedAt = Date.now();
   let timer: ReturnType<typeof setTimeout> | undefined;
 
+  const queries: Array<Promise<unknown>> = [];
+  const race = <T,>(p: Promise<T>) => {
+    queries.push(p);
+    return p;
+  };
+
   try {
-    const query = getPrisma().$queryRaw`SELECT 1`;
+    const client = getPrisma();
+
+    const connectivity = race(client.$queryRaw`SELECT 1`);
+
+    // 单条查询同时验证迁移表存在且七张业务表可访问；任一缺失则 schemaReady=false
+    const schema = race(
+      client.$queryRaw<Array<{ present: bigint | number; migrations: bigint | number }>>`
+        SELECT (
+          SELECT count(*) FROM information_schema.tables
+          WHERE table_schema = 'public'
+            AND table_name IN ('users','sessions','posts','categories','tags','post_tags','audit_logs')
+        ) AS present,
+        (
+          SELECT count(*) FROM information_schema.tables
+          WHERE table_schema = 'public' AND table_name = '_prisma_migrations'
+        ) AS migrations
+      `,
+    );
+
     const timeout = new Promise<never>((_, reject) => {
       timer = setTimeout(() => reject(new Error("database check timeout")), timeoutMs);
       (timer as unknown as { unref?: () => void }).unref?.();
     });
 
     try {
-      await Promise.race([query, timeout]);
+      const [, schemaRows] = (await Promise.race([
+        Promise.all([connectivity, schema]),
+        timeout,
+      ])) as [unknown, Array<{ present: bigint | number; migrations: bigint | number }>];
+      const row = schemaRows[0];
+      const schemaReady = Number(row?.present ?? 0) === 7 && Number(row?.migrations ?? 0) >= 1;
+      return { ok: schemaReady, latencyMs: Date.now() - startedAt, schemaReady };
     } finally {
       if (timer) clearTimeout(timer);
-      // 超时后查询可能仍在进行，显式吞掉其 rejection，避免未处理拒绝
-      query.catch(() => {});
+      // 超时后查询可能仍在进行，显式吞掉 rejection，避免未处理拒绝
+      for (const q of queries) q.catch(() => {});
     }
-
-    return { ok: true, latencyMs: Date.now() - startedAt };
   } catch {
-    return { ok: false, latencyMs: Date.now() - startedAt };
+    return { ok: false, latencyMs: Date.now() - startedAt, schemaReady: false };
   }
 }

@@ -23,7 +23,14 @@ function assertTestDatabase(url: string) {
 assertTestDatabase(RAW_URL);
 
 const { getPrisma, disconnectPrisma } = await import("@/server/db/client");
-const { createPost, listPublishedPosts } = await import("@/server/db/posts");
+const {
+  createPost,
+  listPublishedPosts,
+  getPublicPostBySlug,
+  getAdminPostBySlug,
+  publishPost,
+  archivePost,
+} = await import("@/server/db/posts");
 const { validate, createPostInputSchema, listPostsQuerySchema } = await import("@/lib/validation");
 
 const suffix = `it-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
@@ -258,6 +265,105 @@ describe("查询与分页", () => {
     const rows = await listPublishedPosts({ page: 1, pageSize: 20 });
     const draftSlugs = rows.items.filter((item) => item.slug.startsWith(`${suffix}-`));
     expect(draftSlugs.every((item) => item.status === "PUBLISHED")).toBe(true);
+  });
+});
+
+describe("访问层：公开与后台分离 / 发布状态机（R16/R17）", () => {
+  const pubSlug = `${suffix}-pub`;
+  let pubId = "";
+
+  it("公开详情不返回作者 email / role 等内部身份字段", async () => {
+    const created = await prisma.post.create({
+      data: {
+        slug: pubSlug,
+        title: "公开详情",
+        content: "body",
+        status: "PUBLISHED",
+        publishedAt: new Date(),
+        authorId: ids.userId!,
+      },
+      select: { id: true },
+    });
+    pubId = created.id;
+
+    const detail = await getPublicPostBySlug(pubSlug);
+    expect(detail).not.toBeNull();
+    expect(detail?.author.name).toBe("集成测试作者");
+    const authorKeys = Object.keys(detail?.author ?? {});
+    expect(authorKeys).not.toContain("email");
+    expect(authorKeys).not.toContain("role");
+    expect(JSON.stringify(detail)).not.toContain(`${suffix}@example.com`);
+  });
+
+  it("公开查询看不到草稿，后台查询可以看到（includeDrafts 开关已移除）", async () => {
+    const draftSlug = `${suffix}-draft-sep`;
+    const draftInput = validate(createPostInputSchema, {
+      slug: draftSlug,
+      title: "草稿隔离",
+      content: "body",
+      status: "DRAFT",
+    });
+    expect(draftInput.ok).toBe(true);
+    if (!draftInput.ok) return;
+    await createPost(draftInput.data, ids.userId!);
+    expect(await getPublicPostBySlug(draftSlug)).toBeNull();
+    const admin = await getAdminPostBySlug(draftSlug);
+    expect(admin?.status).toBe("DRAFT");
+    expect(admin?.author.email).toBe(`${suffix}@example.com`);
+  });
+
+  it("重复发布幂等，不重置 publishedAt", async () => {
+    const first = await publishPost(pubId);
+    const second = await publishPost(pubId);
+    expect(first.status).toBe("PUBLISHED");
+    expect(second.publishedAt?.getTime()).toBe(first.publishedAt?.getTime());
+  });
+
+  it("归档后重新发布保留首发时间", async () => {
+    const before = await prisma.post.findUniqueOrThrow({ where: { id: pubId }, select: { publishedAt: true } });
+    const archived = await archivePost(pubId);
+    expect(archived.status).toBe("ARCHIVED");
+    const republished = await publishPost(pubId);
+    expect(republished.status).toBe("PUBLISHED");
+    expect(republished.publishedAt?.getTime()).toBe(before.publishedAt?.getTime());
+  });
+
+  it("DRAFT 直接归档被拒绝（状态转换规则显式）", async () => {
+    const draftSlug = `${suffix}-draft-archive`;
+    const draftInput = validate(createPostInputSchema, {
+      slug: draftSlug,
+      title: "草稿归档",
+      content: "body",
+      status: "DRAFT",
+    });
+    expect(draftInput.ok).toBe(true);
+    if (!draftInput.ok) return;
+    const draft = await createPost(draftInput.data, ids.userId!);
+    await expect(archivePost(draft.id)).rejects.toMatchObject({ name: "PostTransitionError" });
+  });
+
+  it("分页排序含唯一兜底字段（同时间戳不丢不重）", async () => {
+    const sameTime = new Date();
+    await prisma.post.deleteMany({ where: { authorId: ids.userId!, slug: { startsWith: `${suffix}-same-` } } });
+    for (let i = 0; i < 6; i += 1) {
+      await prisma.post.create({
+        data: {
+          slug: `${suffix}-same-${i}`,
+          title: `同时间 ${i}`,
+          content: "body",
+          status: "PUBLISHED",
+          publishedAt: sameTime,
+          authorId: ids.userId!,
+        },
+      });
+    }
+    const page1 = await listPublishedPosts({ page: 1, pageSize: 5 } as { page: number; pageSize: number });
+    const page2 = await listPublishedPosts({ page: 2, pageSize: 5 } as { page: number; pageSize: number });
+    const seen = new Set<string>();
+    for (const item of [...page1.items, ...page2.items]) {
+      expect(seen.has(item.id)).toBe(false);
+      seen.add(item.id);
+    }
   });
 });
 

@@ -1,15 +1,23 @@
--- 数据库角色与权限分离（P1-03）
+-- 数据库角色与权限分离（P1-03 / R08 收敛版）
 --
 -- 目标：
---   synapseai_migrator：具备 DDL 权限，仅用于执行迁移/初始化（一次性任务）
---   synapseai_app     ：只有业务表读写权限，无 CREATE / 无 DDL；应用容器只注入该账户
---   public schema 的 CREATE 权限从 PUBLIC 收回，避免任意登录账户建表
+--   synapseai_migrator：具备 DDL 权限，仅用于执行迁移（一次性任务）
+--   synapseai_app     ：只拥有必要业务表的 DML 权限；审计表只读+追加
+--   public schema 的 CREATE 权限从 PUBLIC 收回
 --
--- 执行方式（psql，需超级用户连接）：
---   psql "$ADMIN_DATABASE_URL" \
---        -v app_password='...' -v migrator_password='...' \
---        -f scripts/postgres/roles.sql
--- 幂等：可重复执行（角色已存在则跳过创建，只更新密码与授权）。
+-- 与旧版的差异（R08 整改）：
+--   1. 不再对 public schema 全部表做无差别 GRANT，改为逐表授权
+--   2. audit_logs 只允许 SELECT / INSERT，明确 REVOKE UPDATE / DELETE / TRUNCATE
+--   3. _prisma_migrations 不授予应用账户任何权限，并显式 REVOKE
+--   4. 取消 ALTER DEFAULT PRIVILEGES（否则未来新增表会自动获得全部 DML 权限）
+--   5. 先 REVOKE 再 GRANT：PostgreSQL 权限是叠加的，只改新授权无法收回历史权限
+--
+-- 执行方式（psql，需超级用户连接；密码由调用方通过受保护的 SQL 文件/标准输入传入，
+-- 不进入命令行参数、日志或 shell trace）：
+--   psql -v ON_ERROR_STOP=1 -f <渲染后的 SQL>
+--
+-- 幂等：可重复执行，建议在「新建库 → 初始化角色」与「迁移完成 → 补逐表授权」各执行一次
+-- （未建表时逐表授权自动跳过，建表后再次执行即完成授权）。
 
 SELECT current_database() AS db \gset
 
@@ -26,30 +34,70 @@ END $$;
 ALTER ROLE synapseai_migrator PASSWORD :'migrator_password';
 ALTER ROLE synapseai_app PASSWORD :'app_password';
 
--- 数据库级连接权限
+-- 数据库级连接权限：先收回，再按需授予
+REVOKE ALL ON DATABASE :"db" FROM synapseai_app;
+REVOKE ALL ON DATABASE :"db" FROM synapseai_migrator;
 GRANT CONNECT ON DATABASE :"db" TO synapseai_migrator;
 GRANT CONNECT ON DATABASE :"db" TO synapseai_app;
 
--- schema 级权限：迁移账户可建对象，应用账户只读结构
+-- schema 级权限
 REVOKE CREATE ON SCHEMA public FROM PUBLIC;
+REVOKE ALL ON SCHEMA public FROM synapseai_app;
 GRANT USAGE, CREATE ON SCHEMA public TO synapseai_migrator;
 GRANT USAGE ON SCHEMA public TO synapseai_app;
 
--- 已有对象授权（迁移已执行时生效；首次执行时为空集，不报错）
-GRANT SELECT, INSERT, UPDATE, DELETE ON ALL TABLES IN SCHEMA public TO synapseai_app;
-GRANT USAGE, SELECT ON ALL SEQUENCES IN SCHEMA public TO synapseai_app;
+-- 先清空应用账户在 public 下所有对象上的历史权限（关键：权限叠加）
+REVOKE ALL ON ALL TABLES IN SCHEMA public FROM synapseai_app;
+REVOKE ALL ON ALL SEQUENCES IN SCHEMA public FROM synapseai_app;
+REVOKE ALL ON ALL FUNCTIONS IN SCHEMA public FROM synapseai_app;
 
--- 未来由迁移账户创建的对象，自动授予应用账户
+-- 取消会把未来新表自动授权给应用账户的默认权限
 ALTER DEFAULT PRIVILEGES FOR ROLE synapseai_migrator IN SCHEMA public
-  GRANT SELECT, INSERT, UPDATE, DELETE ON TABLES TO synapseai_app;
+  REVOKE ALL ON TABLES FROM synapseai_app;
 ALTER DEFAULT PRIVILEGES FOR ROLE synapseai_migrator IN SCHEMA public
-  GRANT USAGE, SELECT ON SEQUENCES TO synapseai_app;
+  REVOKE ALL ON SEQUENCES FROM synapseai_app;
+
+-- 逐表授权：业务表允许完整 DML（应用需要创建/更新/删除业务数据）
+--   使用 DO 块 + to_regclass 判断，使本脚本可在迁移前（只建角色/schema 权限）与
+--   迁移后（补逐表授权）各执行一次，且完全幂等（R09 要求：新建库流程可重复执行）
+DO $$
+DECLARE
+  t text;
+  business_tables text[] := ARRAY['users', 'sessions', 'posts', 'categories', 'tags', 'post_tags'];
+BEGIN
+  FOREACH t IN ARRAY business_tables LOOP
+    IF to_regclass('public.' || t) IS NOT NULL THEN
+      EXECUTE format('REVOKE ALL ON TABLE public.%I FROM synapseai_app', t);
+      EXECUTE format('GRANT SELECT, INSERT, UPDATE, DELETE ON TABLE public.%I TO synapseai_app', t);
+    END IF;
+  END LOOP;
+
+  -- 审计表：只读 + 追加；禁止修改、删除、清空
+  IF to_regclass('public.audit_logs') IS NOT NULL THEN
+    EXECUTE 'REVOKE ALL ON TABLE public.audit_logs FROM synapseai_app';
+    EXECUTE 'GRANT SELECT, INSERT ON TABLE public.audit_logs TO synapseai_app';
+  END IF;
+
+  -- 迁移记录表：应用账户不得读写（防篡改）
+  IF to_regclass('public._prisma_migrations') IS NOT NULL THEN
+    EXECUTE 'REVOKE ALL ON TABLE public._prisma_migrations FROM synapseai_app';
+  END IF;
+END $$;
 
 -- 明确收回应用账户的结构修改能力（双保险）
 REVOKE CREATE ON SCHEMA public FROM synapseai_app;
+
+-- 序列权限：当前 schema 使用 uuid，无序列依赖；如后续引入序列，必须在此显式授权
 
 -- 验证输出
 SELECT rolname, rolcanlogin
 FROM pg_roles
 WHERE rolname IN ('synapseai_migrator', 'synapseai_app')
 ORDER BY rolname;
+
+-- 输出应用账户逐表权限，便于 CI 断言（不泄露口令）
+SELECT table_name, string_agg(privilege_type, ',' ORDER BY privilege_type) AS privileges
+FROM information_schema.role_table_grants
+WHERE grantee = 'synapseai_app' AND table_schema = 'public'
+GROUP BY table_name
+ORDER BY table_name;
