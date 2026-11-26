@@ -141,4 +141,6 @@
 ## 8. 交付状态
 
 - P1-04A：已合并、已在大阪完成 systemd 托管与验收。
-- P1-04B–H：代码、测试、CI、截图已完成，认证 PR 待提交/审查；未合并、未部署、未在生产创建管理员、未开放新后台。
+- P1-04B–H：代码、测试、CI、截图已完成；认证 PR #12 已提交（https://github.com/q19166039-gif/synapseai/pull/12），等待 ChatGPT 独立审查。
+- 提交审查的代码 head：`2abd9b07399fb63358e899723ac92e969f34e965`；GitHub Actions 全部 13 个检查 job 通过，`Publish ARM64 Image` 按非 main 规则跳过。
+- 未合并、未部署、未在生产创建管理员、未开放新后台。
