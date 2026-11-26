@@ -37,18 +37,31 @@
 `deploy.sh` 的硬性检查（任一不满足即退出，不允许“先上线再说”）：
 
 1. **应用镜像与迁移镜像分别校验引用形态**：应用镜像禁止带 `-migrate` 标签；迁移镜像必须是 `-migrate` 或独立 digest（R10）
-2. 生产优先完整 digest；出现 `release-manifest.json` 时交叉校验 `appDigest` / `migrateDigest` / `commit` 三者对应（R10）
-3. 拉取后读取镜像标签 `org.opencontainers.image.source` 与 `org.opencontainers.image.revision`，确认镜像确实由目标 commit 构建，且应用与迁移镜像 commit 相同
-4. 通过 GitHub API 校验该 commit 在 `main` 上存在 `conclusion=success` 的 `pipeline` 运行（同 commit、同一次运行）
-5. 部署锁 `/var/lock/synapseai-deploy.lock`（`flock`）防并发
-6. `APP_IMAGE` / `MIGRATE_IMAGE` 在**整个事务内**固定并 `export`，最终写入 `state/images.env`；后续 compose 命令与重启都读这份文件，不会回到旧版本（R12）
-7. 生产必须显式配置 `MIGRATION_DATABASE_URL`（迁移账户），**禁止回退到应用账户连接串**（R11）
-8. 迁移前强制 `scripts/backup.sh`；**生产环境 `--skip-backup` 直接拒绝**（R14）。备份排在「起库 + 首次角色初始化」之后、迁移之前（首次部署时 `pg_dump` 需要 postgres 容器已就绪）
-9. 角色初始化：`compose up -d postgres` → 等 `pg_isready` → `db-bootstrap-roles.sh`（建角色/库级权限）→ `migrate deploy` → 再次 `db-bootstrap-roles.sh` 补逐表授权（脚本幂等；首次无表时逐表授权由 `to_regclass` 跳过）
-10. 迁移以一次性镜像执行（`prisma migrate deploy` 直连 Node CLI，不运行时下载 pnpm），与应用启动分离
-11. 状态机 `PENDING → MIGRATING → STARTING → VERIFYING → SUCCESS/FAILED`，每次转换写入 `state/deploy-state.json` 与历史；失败记录失败阶段与实际运行版本（R14）
-12. 部署后等待 `healthz`，再在容器内探测 `readyz`（真实查询 + **业务表/schema 就绪**），最后校验容器实际镜像 ID 与目标一致
-13. 迁移已成功但应用启动/验证失败时，**不盲目回退数据库**，状态置 `FAILED` 等人工判断（R14）
+2. **生产必须提供 `--manifest release-manifest.json`**，清单必须同时包含 `appDigest` / `migrateDigest` / `commit` 三个字段，缺一即拒绝；生产部署与回滚都必须使用完整 digest 引用，禁止标签（R20）
+3. 出现清单时交叉校验三个字段的实际取值（全 64 位 sha256、40 位 commit，且与拉取到的镜像一一对应）（R10/R20）
+4. 拉取后读取镜像标签 `org.opencontainers.image.source` 与 `org.opencontainers.image.revision`，确认镜像确实由目标 commit 构建，且应用与迁移镜像 commit 相同
+5. 通过 GitHub API 校验该 commit 在 `main` 上存在 `conclusion=success` 的 `pipeline` 运行（同 commit、同一次运行）
+6. 部署锁 `/var/lock/synapseai-deploy.lock`（`flock`）防并发
+7. `APP_IMAGE` / `MIGRATE_IMAGE` 在**整个事务内**固定并通过**当前进程环境变量**传给 compose；`state/images.env` 只在验收通过后才更新，dry-run / 失败都不写（R19）
+8. 生产必须显式配置 `MIGRATION_DATABASE_URL`（迁移账户），**禁止回退到应用账户连接串**（R11）
+9. 迁移前强制 `scripts/backup.sh`；**生产环境 `--skip-backup` 直接拒绝**（R14）。备份排在「起库 + 首次角色初始化」之后、迁移之前（首次部署时 `pg_dump` 需要 postgres 容器已就绪）
+10. 角色初始化：`compose up -d postgres` → 等 `pg_isready` → `db-bootstrap-roles.sh`（建角色/库级权限）→ `migrate deploy` → 再次 `db-bootstrap-roles.sh` 补逐表授权（脚本幂等；首次无表时逐表授权由 `to_regclass` 跳过）
+11. 迁移前执行 `migrate status` 一致性检查：数据库若已应用本地不存在的更新迁移，拒绝部署（防止把旧 commit 部署到已升级的库）
+12. 迁移以一次性镜像执行（`prisma migrate deploy` 直连 Node CLI，不运行时下载 pnpm），与应用启动分离
+13. 状态机 `PENDING → MIGRATING → STARTING → VERIFYING → SUCCESS/FAILED`，每次转换写入 `state/deploy-state.json` 与历史；失败条目记录 **target（目标 ref/digest/commit）**、**running（失败瞬间实际运行的镜像）**、**migration（applied/pending/error/unknown）** 与失败阶段（R14/R19）
+14. 部署后等待 `healthz`，再在容器内探测 `readyz`（真实查询 + **业务表/schema 就绪**），最后校验容器实际镜像 ID 与目标一致
+15. 迁移已成功但应用启动/验证失败时，**不盲目回退数据库**，状态置 `FAILED` 等人工判断（R14）
+
+### dry-run 与失败恢复（R19）
+
+- `deploy.sh --dry-run` / `rollback.sh --dry-run` / `recover.sh --dry-run`：只做校验与计划打印，**不写 `deploy-state.json`、`images.env`、`release.json`，不改动运行容器**；CI 演练用文件哈希对比回归。
+- 部署失败后：`release.json` 与 `images.env` 仍指向**上一次验收通过**的版本；状态文件记录目标版本、实际运行版本与迁移状态，便于判断是"库已升级、应用未切换"还是"完全没动"。
+- 宿主机重启 / 服务重建后需要重新拉起应用时，**不要直接 `docker compose up -d`**，用统一入口：
+  ```bash
+  ./scripts/recover.sh --dry-run   # 先看 schema 是否与 images.env 里的旧应用兼容
+  ./scripts/recover.sh             # 兼容才启动，否则拒绝并提示前向修复
+  ```
+  该脚本会用 `images.env` 记录的迁移镜像跑 `migrate status`，数据库已领先于旧应用时直接拒绝启动。
 
 ## 回滚流程
 

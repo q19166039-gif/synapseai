@@ -1,0 +1,82 @@
+#!/usr/bin/env bash
+# 失败恢复 / 宿主机重启后的应用启动入口（R19）
+#
+# 为什么需要这个脚本：
+#   部署失败（尤其迁移已成功、应用未通过验收）后，state/images.env 仍指向**旧版本**。
+#   此时若直接 `docker compose up -d`，就会拿旧应用去连已经升级过的库。
+#   因此启动前必须用 images.env 记录的迁移镜像跑 `migrate status`，
+#   确认 schema 与旧应用兼容；不兼容就拒绝启动，交给人工前向修复或回滚方案。
+#
+# 本脚本只启动应用与入口，不写 release.json、不改 images.env、不动数据库结构。
+set -euo pipefail
+cd "$(dirname "$0")/.."
+# shellcheck source=scripts/lib.sh
+. scripts/lib.sh
+
+usage() {
+  cat <<'EOF'
+用法: recover.sh [--dry-run] [--test-mode]
+
+  --dry-run     只做 schema 兼容性检查与镜像打印，不启动容器
+  --test-mode   CI 演练模式（仅 GITHUB_ACTIONS=true 时可用）
+EOF
+}
+
+DRY_RUN=0
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --dry-run) DRY_RUN=1 ;;
+    --test-mode) DEPLOY_TEST_MODE=1 ;;
+    -h|--help) usage; exit 0 ;;
+    *) die "未知参数: $1" ;;
+  esac
+  shift
+done
+
+[ -f "$COMPOSE_FILE" ] || die "缺少 $COMPOSE_FILE"
+[ -f "$ENV_FILE" ] || die "缺少 $ENV_FILE"
+assert_test_mode_allowed
+require_cmd docker curl python3 flock
+acquire_lock
+
+APP_IMAGE="$(images_env_value APP_IMAGE)"
+MIGRATE_IMAGE="$(images_env_value MIGRATE_IMAGE)"
+[ -n "$APP_IMAGE" ] || die "state/images.env 缺少 APP_IMAGE，无可用版本记录"
+[ -n "$MIGRATE_IMAGE" ] || die "state/images.env 缺少 MIGRATE_IMAGE，无法校验 schema 兼容性"
+export APP_IMAGE MIGRATE_IMAGE
+
+log "恢复目标: $APP_IMAGE"
+log "迁移镜像: $MIGRATE_IMAGE"
+[ "$DEPLOY_ENV" = "production" ] && require_production_digest_refs "$APP_IMAGE" "$MIGRATE_IMAGE" || true
+
+# 核心门禁：数据库可能已被新版本迁移过，旧应用不一定还兼容
+assert_schema_compatible_with_refs "$APP_IMAGE" "$MIGRATE_IMAGE"
+
+if [ "$DRY_RUN" -eq 1 ]; then
+  log "dry-run：schema 兼容性检查通过，未启动容器、未修改任何状态"
+  exit 0
+fi
+
+FAIL_STAGE="starting"
+on_exit() {
+  local rc=$?
+  if [ "$rc" -ne 0 ]; then
+    MIGRATION_STATE="$(migration_state_summary 20 || printf 'unknown')"
+    set_state FAILED "${FAIL_STAGE:-unknown}" "恢复启动失败（exit=$rc，迁移状态=${MIGRATION_STATE}）"
+  fi
+}
+trap on_exit EXIT
+
+compose up -d --remove-orphans
+
+FAIL_STAGE="verifying"
+wait_http_200 "$HEALTH_URL" 150 "healthz"
+log "healthz 通过"
+wait_readyz 90
+log "readyz 通过"
+verify_running_image "$APP_IMAGE" >/dev/null
+log "运行镜像与 images.env 记录一致"
+
+MIGRATION_STATE="applied"
+set_state SUCCESS "recovered" "使用 images.env 记录的版本恢复启动"
+log "恢复完成（未修改 release.json / images.env / 数据库结构）"

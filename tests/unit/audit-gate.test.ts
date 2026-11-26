@@ -100,6 +100,61 @@ describe("fail-closed 基础场景", () => {
     const r = run({ prod: file(cleanReport), all: file(cleanReport), status, allow: allowlist([]) });
     expect(r.code).toBe(0);
   });
+
+  it("报告是 JSON null → 失败", () => {
+    const status = file(okStatus);
+    const r = run({ prod: file("null"), all: cleanReport, status, allow: allowlist([]) });
+    expect(r.code).toBe(1);
+    expect(r.stderr).toContain("结构非法");
+  });
+
+  it("报告是 JSON 数组 → 失败", () => {
+    const status = file(okStatus);
+    const r = run({ prod: file("[]"), all: cleanReport, status, allow: allowlist([]) });
+    expect(r.code).toBe(1);
+    expect(r.stderr).toContain("结构非法");
+  });
+
+  it("advisories 为 null → 失败", () => {
+    const status = file(okStatus);
+    const r = run({ prod: file(JSON.stringify({ advisories: null })), all: cleanReport, status, allow: allowlist([]) });
+    expect(r.code).toBe(1);
+    expect(r.stderr).toContain("advisories 必须是对象");
+  });
+
+  it("状态文件缺少 ALL_EXIT → 失败", () => {
+    const status = file("PROD_EXIT=0\n");
+    const r = run({ prod: file(cleanReport), all: file(cleanReport), status, allow: allowlist([]) });
+    expect(r.code).toBe(1);
+    expect(r.stderr).toContain("缺少 ALL_EXIT");
+  });
+
+  it("状态文件含无法解析的行 → 失败", () => {
+    const status = file("PROD_EXIT=0\nALL_EXIT=0\nnoise\n");
+    const r = run({ prod: file(cleanReport), all: file(cleanReport), status, allow: allowlist([]) });
+    expect(r.code).toBe(1);
+    expect(r.stderr).toContain("非法行");
+  });
+});
+
+describe("漏洞等级与豁免边界", () => {
+  it("未知严重等级 → 失败（不得静默忽略）", () => {
+    const status = file(foundStatus);
+    const weird = JSON.stringify({
+      advisories: { "9999": { module_name: "left-package", severity: "SEVERE", title: "级别损坏" } },
+    });
+    const r = run({ prod: file(weird), all: file(weird), status, allow: allowlist([]) });
+    expect(r.code).toBe(1);
+    expect(r.stderr).toContain("未知漏洞等级");
+  });
+
+  it("缺少 severity 字段 → 失败", () => {
+    const status = file(foundStatus);
+    const missing = JSON.stringify({ advisories: { "9999": { module_name: "left-package", title: "无级别" } } });
+    const r = run({ prod: file(missing), all: file(missing), status, allow: allowlist([]) });
+    expect(r.code).toBe(1);
+    expect(r.stderr).toContain("未知漏洞等级");
+  });
 });
 
 describe("漏洞与豁免", () => {
@@ -123,6 +178,34 @@ describe("漏洞与豁免", () => {
     ]);
     const r = run({ prod: file(highReport), all: file(highReport), status, allow });
     expect(r.code).toBe(0);
+  });
+
+  it("按 advisory URL 精确豁免 → 通过", () => {
+    const status = file(foundStatus);
+    const allow = allowlist([
+      {
+        module: "left-package",
+        advisory: "https://example.test/adv/1234",
+        reason: "该包仅用于构建期且调用路径不可达，已评估无利用条件",
+        expires: "2099-12-31",
+      },
+    ]);
+    const r = run({ prod: file(highReport), all: file(highReport), status, allow });
+    expect(r.code).toBe(0);
+  });
+
+  it("整包豁免（不给 advisory）→ 失败", () => {
+    const status = file(foundStatus);
+    const allow = allowlist([
+      {
+        module: "left-package",
+        reason: "该包历史漏洞较多，整体豁免以便先发布后续再说",
+        expires: "2099-12-31",
+      },
+    ]);
+    const r = run({ prod: file(highReport), all: file(highReport), status, allow });
+    expect(r.code).toBe(1);
+    expect(r.stderr).toContain("缺少 advisory");
   });
 
   it("过期豁免 → 失败", () => {

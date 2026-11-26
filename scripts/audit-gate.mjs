@@ -43,26 +43,26 @@ function fail(reason) {
   failures.push(reason);
 }
 
-/** 读取并解析报告；任何异常都记为失败并返回 null */
+/** 读取并解析报告；任何异常都记为失败并返回 undefined（null 是合法 JSON 值，要交给结构校验去拒绝） */
 function loadReport(file, label) {
   if (!file) {
     fail(`${label}报告路径未提供`);
-    return null;
+    return undefined;
   }
   if (!existsSync(file)) {
     fail(`${label}报告不存在：${file}`);
-    return null;
+    return undefined;
   }
   const raw = readFileSync(file, "utf8").trim();
   if (!raw) {
     fail(`${label}报告为空文件：${file}`);
-    return null;
+    return undefined;
   }
   try {
     return JSON.parse(raw);
   } catch {
     fail(`${label}报告不是合法 JSON：${file}`);
-    return null;
+    return undefined;
   }
 }
 
@@ -75,12 +75,24 @@ function loadStatus(file) {
   const raw = readFileSync(file, "utf8");
   const map = {};
   for (const line of raw.split(/\r?\n/)) {
+    if (!line.trim()) continue;
     const m = line.match(/^(PROD_EXIT|ALL_EXIT)=(-?\d+)$/);
-    if (m) map[m[1]] = Number(m[2]);
+    if (!m) {
+      // 状态文件里出现无法解析的行（例如被截断、被追加了别的输出）都不能信任
+      fail(`扫描状态文件包含非法行：${line.slice(0, 40)}`);
+      return null;
+    }
+    if (m[1] in map) {
+      fail(`扫描状态文件重复定义 ${m[1]}`);
+      return null;
+    }
+    map[m[1]] = Number(m[2]);
   }
-  if (!("PROD_EXIT" in map)) {
-    fail("扫描状态文件缺少 PROD_EXIT");
-    return null;
+  for (const key of ["PROD_EXIT", "ALL_EXIT"]) {
+    if (!(key in map)) {
+      fail(`扫描状态文件缺少 ${key}（两种范围都必须有退出码，不能只跑一半）`);
+      return null;
+    }
   }
   return map;
 }
@@ -91,14 +103,30 @@ function assertScanHealthy(code, label) {
   fail(`${label}扫描工具异常退出（exit=${code}），按失败处理`);
 }
 
+const SEVERITIES = new Set(["critical", "high", "moderate", "medium", "low", "info"]);
+
+function isPlainObject(value) {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
 function detectFormat(data, label) {
-  if (!data || typeof data !== "object") {
-    fail(`${label}报告结构不是对象`);
+  // null / 数组 / 标量 / 空对象一律不认：扫描工具崩溃或输出被替换时不能静默通过
+  if (!isPlainObject(data)) {
+    fail(`${label}报告结构非法（必须是 JSON 对象，不能是 null / 数组 / 标量）`);
     return "invalid";
   }
-  if (data.advisories && typeof data.advisories === "object") return "advisories";
-  if (data.vulnerabilities && typeof data.vulnerabilities === "object") return "vulnerabilities";
-  fail(`${label}报告结构无法识别（缺少 advisories / vulnerabilities）`);
+  if ("advisories" in data && !isPlainObject(data.advisories)) {
+    fail(`${label}报告的 advisories 必须是对象（不能是 null / 数组）`);
+    return "invalid";
+  }
+  if ("vulnerabilities" in data && !isPlainObject(data.vulnerabilities)) {
+    fail(`${label}报告的 vulnerabilities 必须是对象（不能是 null / 数组）`);
+    return "invalid";
+  }
+  if (isPlainObject(data.advisories) || isPlainObject(data.vulnerabilities)) {
+    return "advisories" in data ? "advisories" : "vulnerabilities";
+  }
+  fail(`${label}报告结构无法识别（缺少 advisories / vulnerabilities 对象）`);
   return "invalid";
 }
 
@@ -106,6 +134,10 @@ function toFindings(data, format) {
   const out = [];
   if (format === "advisories") {
     for (const [id, adv] of Object.entries(data.advisories)) {
+      if (!isPlainObject(adv)) {
+        out.push({ id: String(id), module: "unknown", severity: "invalid", title: "", url: "" });
+        continue;
+      }
       out.push({
         id: String(id),
         module: String(adv.module_name ?? "unknown"),
@@ -117,7 +149,11 @@ function toFindings(data, format) {
   }
   if (format === "vulnerabilities") {
     for (const [name, vul] of Object.entries(data.vulnerabilities)) {
-      const via = Array.isArray(vul.via) ? vul.via.find((v) => typeof v === "object") : undefined;
+      if (!isPlainObject(vul)) {
+        out.push({ id: String(name), module: String(name), severity: "invalid", title: "", url: "" });
+        continue;
+      }
+      const via = Array.isArray(vul.via) ? vul.via.find((v) => isPlainObject(v)) : undefined;
       out.push({
         id: String(vul.id ?? name),
         module: String(name),
@@ -157,17 +193,24 @@ const allData = loadReport(opts.all, "全部依赖");
 
 let prodFindings = [];
 let allFindings = [];
-if (prodData) {
+if (prodData !== undefined) {
   const fmt = detectFormat(prodData, "生产依赖");
   if (fmt !== "invalid") prodFindings = toFindings(prodData, fmt);
 }
-if (allData) {
+if (allData !== undefined) {
   const fmt = detectFormat(allData, "全部依赖");
   if (fmt !== "invalid") allFindings = toFindings(allData, fmt);
 }
 if (status) {
   assertScanHealthy(status.PROD_EXIT, "生产依赖");
-  if ("ALL_EXIT" in status) assertScanHealthy(status.ALL_EXIT, "全部依赖");
+  assertScanHealthy(status.ALL_EXIT, "全部依赖");
+}
+
+// 未知严重等级不能当"不是 high"放过去：级别字段损坏/新增枚举时必须人工确认
+for (const finding of [...prodFindings, ...allFindings]) {
+  if (!SEVERITIES.has(finding.severity)) {
+    fail(`发现未知漏洞等级（${finding.module} severity=${finding.severity}），拒绝静默忽略`);
+  }
 }
 
 const allowEntries = loadAllowlist(opts.allow);
@@ -177,6 +220,9 @@ for (const entry of allowEntries) {
   const problems = [];
   if (!pkg) problems.push("缺少 module/package");
   if (pkg.includes("*")) problems.push("禁止通配符豁免");
+  // 豁免必须精确到 advisory ID 或 URL：整包豁免会顺带放过未来该包的所有新漏洞
+  const advisory = entry.advisory ? String(entry.advisory).trim() : "";
+  if (!advisory) problems.push("缺少 advisory（必须精确到 advisory ID 或 URL，禁止整包豁免）");
   if (!entry.reason || String(entry.reason).trim().length < 10) problems.push("reason 不足 10 字");
   if (!entry.expires) problems.push("缺少 expires");
   else if (String(entry.expires) <= today) problems.push("expires 已过期");
@@ -184,15 +230,13 @@ for (const entry of allowEntries) {
     fail(`豁免条目无效（${pkg || "未命名"}）：${problems.join("、")}`);
     continue;
   }
-  validEntries.push({ module: pkg, advisory: entry.advisory ? String(entry.advisory) : "" });
+  validEntries.push({ module: pkg, advisory });
 }
 
 function isCovered(finding) {
-  return validEntries.some((entry) => {
-    if (entry.module !== finding.module) return false;
-    if (!entry.advisory) return true;
-    return entry.advisory === finding.id || entry.advisory === finding.url;
-  });
+  return validEntries.some(
+    (entry) => entry.module === finding.module && (entry.advisory === finding.id || entry.advisory === finding.url),
+  );
 }
 
 const prodBlocking = prodFindings.filter((f) => BLOCKING.has(f.severity));

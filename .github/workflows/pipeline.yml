@@ -185,7 +185,7 @@ jobs:
           set -euo pipefail
           sudo apt-get update && sudo apt-get install -y shellcheck
           shellcheck -S warning -x \
-            scripts/lib.sh scripts/deploy.sh scripts/rollback.sh scripts/backup.sh scripts/restore.sh \
+            scripts/lib.sh scripts/deploy.sh scripts/rollback.sh scripts/recover.sh scripts/backup.sh scripts/restore.sh \
             scripts/db-bootstrap-roles.sh scripts/db-restore-drill.sh
           for f in scripts/*.sh; do bash -n "$f"; done
           command -v actionlint >/dev/null || true
@@ -416,20 +416,38 @@ jobs:
           print("OK：重复部署成功，previous 已持久化")
           PY
           grep -c "SUCCESS" state/deploy-history.log
+      - name: 场景 2b｜dry-run 不得改动正式部署状态、images.env 与 release.json
+        run: |
+          set -euo pipefail
+          sha256sum state/release.json state/images.env state/deploy-state.json > /tmp/state-before.txt
+          ./scripts/deploy.sh "${IMG}:${SHA}" --migrate-image "${IMG}:${SHA}-migrate" --dry-run --test-mode
+          ./scripts/recover.sh --dry-run --test-mode
+          sha256sum state/release.json state/images.env state/deploy-state.json > /tmp/state-after.txt
+          diff -u /tmp/state-before.txt /tmp/state-after.txt && echo "OK：dry-run 未改动 release/images.env/deploy-state"
       - name: 场景 3｜错误镜像引用必须拒绝
         run: |
           set -euo pipefail
+          sha256sum state/release.json state/images.env state/deploy-state.json > /tmp/state-before-reject.txt
+          python3 - <<'PY'
+          import json
+          cur = json.load(open("state/release.json"))["current"]
+          json.dump({"commit": cur["commit"], "appDigest": cur["digest"]}, open("/tmp/manifest-no-migrate.json", "w"))
+          PY
           run_fail() { desc="$1"; shift; if "$@" >/tmp/reject.log 2>&1; then echo "安全失败：$desc 竟然通过"; cat /tmp/reject.log; exit 1; fi; echo "OK：$desc 被拒绝"; tail -n 3 /tmp/reject.log; }
           run_fail "应用镜像使用 -migrate 标签" ./scripts/deploy.sh "${IMG}:${SHA}-migrate" --migrate-image "${IMG}:${SHA}-migrate" --test-mode
           run_fail "迁移镜像缺少 -migrate 标签" ./scripts/deploy.sh "${IMG}:${SHA}" --migrate-image "${IMG}:${SHA}" --test-mode
           run_fail "标签不是 40 位 commit" ./scripts/deploy.sh "${IMG}:latest" --migrate-image "${IMG}:${SHA}-migrate" --test-mode
           run_fail "镜像未加载（引用不存在）" ./scripts/deploy.sh "${IMG}:$(printf 'a%.0s' {1..40})" --migrate-image "${IMG}:${SHA}-migrate" --test-mode
+          run_fail "清单缺少 migrateDigest" ./scripts/deploy.sh "${IMG}:${SHA}" --migrate-image "${IMG}:${SHA}-migrate" --manifest /tmp/manifest-no-migrate.json --test-mode
           python3 - <<'PY'
           import json
           st = json.load(open("state/deploy-state.json"))
-          assert st["status"] == "FAILED", st
-          print("OK：被拒绝的部署未污染运行状态（记录为 FAILED 并保留失败阶段：" + st["stage"] + "）")
+          assert st["status"] == "SUCCESS", st
+          assert st["stage"] == "completed", st
+          print("OK：被拒绝的部署未污染正式状态（仍为上一次 SUCCESS，阶段=" + st["stage"] + "）")
           PY
+          sha256sum state/release.json state/images.env state/deploy-state.json > /tmp/state-after-reject.txt
+          diff -u /tmp/state-before-reject.txt /tmp/state-after-reject.txt && echo "OK：被拒绝的部署未改动 release/images.env/deploy-state"
       - name: 场景 4｜回滚 dry-run（同一 schema 版本，校验通过后不改变运行状态）
         run: |
           set -euo pipefail
@@ -447,6 +465,7 @@ jobs:
             --label "org.opencontainers.image.revision=${SHA}" \
             --label "org.opencontainers.image.source=${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}" /tmp/drill-bad
           docker tag drill-bad-migrate "${IMG}:${SHA}-migrate"
+          sha256sum state/release.json state/images.env > /tmp/release-before-fail.txt
           RUNNING_BEFORE=$(docker compose -f compose.prod.yaml --env-file .env --env-file state/images.env ps -q app | xargs -r docker inspect --format '{{.Image}}')
           if ./scripts/deploy.sh "${IMG}:${SHA}" --migrate-image "${IMG}:${SHA}-migrate" --test-mode > /tmp/migrate-fail.log 2>&1; then
             echo "安全失败：迁移失败仍然被认为部署成功"; cat /tmp/migrate-fail.log; exit 1
@@ -458,13 +477,18 @@ jobs:
           st = json.load(open("state/deploy-state.json"))
           assert st["status"] == "FAILED", st
           assert st["stage"] in {"migrating", "roles-bootstrap"}, st
-          print("OK：迁移失败记录为 FAILED，阶段=" + st["stage"] + "，未进入启动/验证阶段")
+          assert st["migration"]["status"] in {"applied", "pending", "error", "unknown"}, st
+          assert st["target"]["app"]["ref"], st
+          assert st["running"]["appIsTarget"] is False, st
+          print("OK：迁移失败记录为 FAILED，阶段=" + st["stage"] + "，迁移状态=" + st["migration"]["status"])
           print("失败时运行中的应用镜像仍为：" + before)
           PY
           AFTER=$(docker compose -f compose.prod.yaml --env-file .env --env-file state/images.env ps -q app | xargs -r docker inspect --format '{{.Image}}')
           if [ "$AFTER" != "$RUNNING_BEFORE" ]; then
             echo "安全失败：迁移失败后运行镜像被更换（旧应用被破坏）"; exit 1
           fi
+          sha256sum state/release.json state/images.env > /tmp/release-after-fail.txt
+          diff -u /tmp/release-before-fail.txt /tmp/release-after-fail.txt && echo "OK：失败后 release.json / images.env 仍记录上一验收版本"
           echo "OK：迁移失败未替换运行中的应用容器，未盲目回退数据库"
       - name: 失败时打印容器状态与日志（定位用，已脱敏）
         if: failure()

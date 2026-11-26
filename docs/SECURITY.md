@@ -13,7 +13,7 @@
   - 响应仅含 `status`、`latencyMs`、`database.ok/schemaReady`，不返回连接串 / SQL / 堆栈。
   - Caddy 公网入口对 `/api/readyz` 直接 404；Caddy 只信任私有网段与回环的 `X-Forwarded-*`。
 - 日志：Caddy 使用 `console` 编码器，仅记录方法/URI/状态/耗时/客户端 IP，**不记录请求头**，因此不会落盘 Cookie 或 Authorization。若将来改为 `json` 并开启 `request>headers`，必须先加 `filter` 删除 `Cookie` / `Authorization` / `X-Api-Key`。
-- 依赖漏洞门禁（R06 / R13 fail-closed）：报告缺失、空文件、非法 JSON、结构无法识别、扫描工具非 0/1 退出 → 一律失败；生产依赖 critical/high 未处置即失败；豁免必须精确（禁止通配符）、`reason` ≥10 字、`expires` 未过期，过期自动失效。`pnpm audit` 的 exit 1（有发现）与网络/registry 故障（其他非零码）分开处理。
+- 依赖漏洞门禁（R06 / R13 / R20 fail-closed）：报告缺失、空文件、非法 JSON、JSON `null` / 数组 / `advisories` 为 `null` 等非法结构、扫描工具非 0/1 退出 → 一律失败；状态文件必须同时含有效的 `PROD_EXIT` 与 `ALL_EXIT`（缺一、重复或含非法行都失败）；生产依赖 critical/high 未处置即失败；**未知严重等级（字段缺失或不在已知枚举内）直接失败，不得当作“非高危”跳过**；豁免必须精确到模块 + **具体 advisory ID 或 URL**、`reason` ≥10 字、`expires` 未过期，**禁止整包豁免**（会顺带放过该包未来新增漏洞）。`pnpm audit` 的 exit 1（有发现）与网络/registry 故障（其他非零码）分开处理。
 - FAQ：`pnpm audit --prod --json` 与全部依赖分别收集退出码写入状态文件，由 `scripts/audit-gate.mjs` 统一判定，避免“报告生成失败仍被判通过”。
 - ShellCheck 是强制门禁（`-S warning -x`，不再用 `|| true` 掩盖），部署链路脚本必须无 warning 才允许发布镜像。
 - 供应链：所有第三方 Actions 固定到完整 commit SHA；gitleaks 二进制下载后按固定 SHA256 校验（`9991e0b2…`）。

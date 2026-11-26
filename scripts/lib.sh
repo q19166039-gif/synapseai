@@ -23,10 +23,14 @@ log() { printf '[deploy] %s\n' "$*"; }
 warn() { printf '[deploy] 警告: %s\n' "$*" >&2; }
 die() { printf '[deploy] 错误: %s\n' "$*" >&2; exit 1; }
 
-# compose 始终带上持久化的镜像引用文件，保证重启/后续命令不会回到旧版本
+# compose 的镜像来源优先级：当前进程环境变量 > state/images.env > .env
+# 部署事务内 APP_IMAGE/MIGRATE_IMAGE 由调用方 export，绝不提前写入 images.env；
+# 只有验收通过后 images.env 才被更新（R19 状态与正式版本分离）。
 compose() {
   local args=(-f "$COMPOSE_FILE" --env-file "$ENV_FILE")
-  [ -f "$IMAGES_ENV_FILE" ] && args+=(--env-file "$IMAGES_ENV_FILE")
+  if [ -z "${APP_IMAGE:-}" ] || [ -z "${MIGRATE_IMAGE:-}" ]; then
+    [ -f "$IMAGES_ENV_FILE" ] && args+=(--env-file "$IMAGES_ENV_FILE")
+  fi
   docker compose "${args[@]}" "$@"
 }
 
@@ -164,27 +168,62 @@ print(ok[0]["html_url"])
 PY
 }
 
-# --- 发布清单（R10）：应用镜像 / 迁移镜像 / commit 三者必须互相对应 ---
+# --- 发布清单（R10/R20）：appDigest / migrateDigest / commit 三者必须齐全且互相对应 ---
+# 缺任一字段都失败：不允许「只有应用 digest、迁移镜像靠标签猜」的清单通过。
 verify_release_manifest() { # $1=manifest json path $2=app digest $3=migrate digest $4=commit
   local manifest="$1" app_digest="$2" migrate_digest="$3" commit="$4"
   [ -r "$manifest" ] || die "发布清单不可读：$manifest"
   MANIFEST_JSON="$(cat "$manifest")" python3 - "$app_digest" "$migrate_digest" "$commit" <<'PY'
-import json, os, sys
+import json, os, re, sys
 app, migrate, commit = sys.argv[1:4]
 data = json.loads(os.environ["MANIFEST_JSON"])
-def norm(d): return d.split("@")[-1]
+if not isinstance(data, dict):
+    print("发布清单根节点必须是对象", file=sys.stderr)
+    sys.exit(4)
+
+SHA256 = re.compile(r"^sha256:[0-9a-f]{64}$")
+
+def norm(value):
+    text = "" if value is None else str(value)
+    return text.split("@")[-1]
+
 errors = []
-if norm(str(data.get("appDigest", ""))) != norm(app):
-    errors.append(f"清单应用镜像 digest 不一致：{data.get('appDigest')} != {app}")
-if data.get("migrateDigest") and norm(str(data["migrateDigest"])) != norm(migrate):
-    errors.append(f"清单迁移镜像 digest 不一致：{data['migrateDigest']} != {migrate}")
-if str(data.get("commit", "")) != commit:
-    errors.append(f"清单 commit 不一致：{data.get('commit')} != {commit}")
+for field in ("appDigest", "migrateDigest", "commit"):
+    if field not in data or data[field] in (None, ""):
+        errors.append(f"发布清单缺少 {field}（必须同时包含 appDigest / migrateDigest / commit）")
+if not errors:
+    if not SHA256.match(str(data["appDigest"])):
+        errors.append(f"appDigest 不是完整 sha256 digest：{data['appDigest']}")
+    if not SHA256.match(str(data["migrateDigest"])):
+        errors.append(f"migrateDigest 不是完整 sha256 digest：{data['migrateDigest']}")
+    if not re.match(r"^[0-9a-f]{40}$", str(data["commit"])):
+        errors.append(f"commit 不是 40 位 commit SHA：{data['commit']}")
+    if norm(data["appDigest"]) != norm(app):
+        errors.append(f"清单应用镜像 digest 不一致：{data['appDigest']} != {app}")
+    if norm(data["migrateDigest"]) != norm(migrate):
+        errors.append(f"清单迁移镜像 digest 不一致：{data['migrateDigest']} != {migrate}")
+    if str(data["commit"]) != commit:
+        errors.append(f"清单 commit 不一致：{data['commit']} != {commit}")
+
 if errors:
     for e in errors: print(e, file=sys.stderr)
     sys.exit(4)
 print("manifest-ok")
 PY
+}
+
+# 生产（非演练）必须使用完整 digest 引用；标签只允许在 CI 演练里出现
+require_production_digest_refs() { # $1=app ref $2=migrate ref
+  [ "$DEPLOY_ENV" = "production" ] || return 0
+  [ "$DEPLOY_TEST_MODE" != "1" ] || return 0
+  case "$1" in
+    *@sha256:*) : ;;
+    *) die "生产部署必须使用应用镜像完整 digest 引用（当前：$1）" ;;
+  esac
+  case "$2" in
+    *@sha256:*) : ;;
+    *) die "生产部署必须使用迁移镜像完整 digest 引用（当前：$2）" ;;
+  esac
 }
 
 wait_http_200() { # $1=url $2=timeout seconds $3=描述
@@ -237,23 +276,48 @@ persist_images() { # $1=app ref $2=app digest $3=migrate ref $4=migrate digest
   chmod 600 "$IMAGES_ENV_FILE"
 }
 
-# 部署状态机（R14）：PENDING / MIGRATING / STARTING / VERIFYING / SUCCESS / FAILED
+# 部署状态机（R14/R19）：PENDING / MIGRATING / STARTING / VERIFYING / SUCCESS / FAILED
+# 记录三类版本信息，便于失败后人工判断：
+#   target  —— 本次要部署的镜像（ref + digest）与 commit
+#   running —— 失败瞬间实际在运行的 app 容器镜像（不是目标镜像）
+#   migration —— 数据库迁移状态（applied / pending / unknown / error）
 set_state() { # $1=status $2=stage $3=detail
   mkdir -p "$STATE_DIR"
   local status="$1" stage="$2" detail="${3:-}" tmp
+  local running_id="" running_ref=""
+  running_id="$(running_app_image_id || true)"
+  if [ -n "$running_id" ]; then
+    running_ref="$(docker image inspect --format '{{ index .RepoTags 0 }}' "$running_id" 2>/dev/null || true)"
+  fi
   tmp="$(mktemp "$STATE_DIR/state.XXXXXX")"
   STATE_STATUS="$status" STATE_STAGE="$stage" STATE_DETAIL="$detail" \
   APP_REF="${APP_IMAGE:-}" APP_DIGEST="${APP_IMAGE_DIGEST:-}" \
   MIG_REF="${MIGRATE_IMAGE:-}" MIG_DIGEST="${MIGRATE_IMAGE_DIGEST:-}" \
+  DEPLOY_COMMIT_ENV="${DEPLOY_COMMIT:-}" \
+  RUNNING_ID="$running_id" RUNNING_REF="${RUNNING_REF_OVERRIDE:-$running_ref}" \
+  MIGRATION_STATE="${MIGRATION_STATE:-unknown}" \
   python3 > "$tmp" <<'PY'
 import datetime, json, os
 now = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+target = {
+    "app": {"ref": os.environ.get("APP_REF", ""), "digest": os.environ.get("APP_DIGEST", "")},
+    "migrate": {"ref": os.environ.get("MIG_REF", ""), "digest": os.environ.get("MIG_DIGEST", "")},
+    "commit": os.environ.get("DEPLOY_COMMIT_ENV", ""),
+}
+running = {
+    "app": {"ref": os.environ.get("RUNNING_REF", ""), "imageId": os.environ.get("RUNNING_ID", "")},
+    "appIsTarget": bool(os.environ.get("RUNNING_ID")) and os.environ.get("RUNNING_ID") == os.environ.get("APP_IMAGE_DIGEST", ""),
+}
 state = {
     "status": os.environ["STATE_STATUS"],
     "stage": os.environ["STATE_STAGE"],
     "detail": os.environ["STATE_DETAIL"],
-    "app": {"ref": os.environ.get("APP_REF", ""), "digest": os.environ.get("APP_DIGEST", "")},
-    "migrate": {"ref": os.environ.get("MIG_REF", ""), "digest": os.environ.get("MIG_DIGEST", "")},
+    "target": target,
+    "running": running,
+    "migration": {"status": os.environ.get("MIGRATION_STATE", "unknown")},
+    # 兼容旧字段（历史脚本/演练断言使用）
+    "app": target["app"],
+    "migrate": target["migrate"],
     "updatedAt": now,
 }
 print(json.dumps(state, indent=2, ensure_ascii=False))
@@ -262,6 +326,89 @@ PY
   chmod 600 "$STATE_FILE"
   printf '%s %s %s %s\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$status" "$stage" "${detail//$'\n'/ }" >> "$HISTORY_FILE"
   chmod 600 "$HISTORY_FILE" 2>/dev/null || true
+}
+
+# 当前实际运行的 app 容器镜像 ID（没有容器时输出空）
+running_app_image_id() {
+  local cid
+  cid="$(compose ps -q app 2>/dev/null | head -n1 || true)"
+  [ -n "$cid" ] || return 0
+  docker inspect --format '{{.Image}}' "$cid" 2>/dev/null || true
+}
+
+# 数据库迁移状态摘要：用当前事务里的迁移镜像跑 `prisma migrate status`（超时保护）
+# 输出 applied / pending / error / unknown（不打印连接串）
+migration_state_summary() { # $1=timeout seconds
+  local timeout="${1:-20}" log rc
+  [ -n "${MIGRATE_IMAGE:-}" ] || { printf 'unknown'; return 0; }
+  log="$(mktemp)"
+  set +e
+  if command -v timeout >/dev/null 2>&1; then
+    timeout "$timeout" bash -c 'set -e; . scripts/lib.sh; run_migrator "migrate status"' >"$log" 2>&1
+  else
+    run_migrator "migrate status" >"$log" 2>&1
+  fi
+  rc=$?
+  set -e
+  local result="unknown"
+  if [ "$rc" -eq 0 ]; then
+    result="applied"
+  elif grep -qi "pending" "$log"; then
+    result="pending"
+  else
+    result="error"
+  fi
+  rm -f "$log"
+  printf '%s' "$result"
+}
+
+# 生产启动/恢复前的 schema 兼容性门禁（R19）：
+# 数据库可能已被新版本迁移过，此时不能仅凭旧 images.env 起旧应用。
+assert_schema_compatible_with_refs() { # $1=app ref $2=migrate ref $3=超时
+  local app_ref="$1" mig_ref="$2" timeout="${3:-30}"
+  APP_IMAGE="$app_ref" MIGRATE_IMAGE="$mig_ref" export APP_IMAGE MIGRATE_IMAGE
+  log "校验 schema 与目标应用的兼容性（migrate status）"
+  local log rc
+  log="$(mktemp)"
+  set +e
+  run_migrator "migrate status" >"$log" 2>&1
+  rc=$?
+  set -e
+  if [ "$rc" -ne 0 ]; then
+    warn "schema 与目标应用不兼容（数据库已应用更新的迁移），拒绝启动旧应用。摘要："
+    sed -e 's#postgres\(ql\)\?://[^ ]*#<redacted-database-url>#g' "$log" >&2 || true
+    rm -f "$log"
+    die "数据库 schema 已领先于目标应用镜像；请前向修复或按回滚方案人工处理，禁止仅凭 images.env 启动旧应用"
+  fi
+  rm -f "$log"
+  log "schema 兼容性检查通过"
+}
+
+# 迁移历史一致性：数据库不能已应用「本地 migrations 目录里不存在」的更新迁移
+# （否则说明数据库比目标版本新，继续 migrate deploy 会留下不可回退的结构差异）
+assert_migration_history_not_ahead() {
+  local log rc
+  log="$(mktemp)"
+  set +e
+  run_migrator "migrate status" >"$log" 2>&1
+  rc=$?
+  set -e
+  if grep -qE "but (are|is) missing from the local migrations directory|applied to the database, but missing" "$log"; then
+    sed -e 's#postgres\(ql\)\?://[^ ]*#<redacted-database-url>#g' "$log" >&2 || true
+    rm -f "$log"
+    die "数据库已应用比目标版本更新的迁移，拒绝继续部署（请改用前向修复或人工评审方案）"
+  fi
+  rm -f "$log"
+  # migrate status 在有未应用迁移时返回 1 属正常（首次部署），其余错误码说明连接/权限有问题
+  if [ "$rc" -ne 0 ] && [ "$rc" -ne 1 ]; then
+    die "无法读取迁移状态（exit=$rc），拒绝在状态未知时执行迁移"
+  fi
+}
+
+# 读取 images.env 中的键值（文件不存在输出空）
+images_env_value() { # $1=key
+  [ -r "$IMAGES_ENV_FILE" ] || return 0
+  sed -n "s/^$1=//p" "$IMAGES_ENV_FILE" | head -n1
 }
 
 # 原子写入发布状态（保留 current 与 previous，均记录引用与 digest）

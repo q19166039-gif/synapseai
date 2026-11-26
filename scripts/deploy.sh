@@ -68,19 +68,11 @@ MIG_KIND="$(parse_migrate_image_ref "$MIGRATE_IMAGE")"
 log "应用镜像: $IMAGE_REF ($APP_KIND)"
 log "迁移镜像: $MIGRATE_IMAGE ($MIG_KIND)"
 
-# 生产必须使用迁移账户连接串（R11）
+# 生产必须使用迁移账户连接串（R11）；正式部署必须提供发布清单并使用完整 digest（R20）
 if [ "$DEPLOY_ENV" = "production" ] && [ "$DEPLOY_TEST_MODE" != "1" ]; then
   grep -qE '^MIGRATION_DATABASE_URL=.*[^ ]' "$ENV_FILE" || die "生产环境必须在 $ENV_FILE 显式配置 MIGRATION_DATABASE_URL（禁止回退到应用账户连接串）"
+  [ -n "$MANIFEST" ] || die "生产部署必须提供 --manifest release-manifest.json（含 appDigest / migrateDigest / commit）"
 fi
-
-set_state PENDING "validate" "开始校验镜像与门禁"
-FAIL_STAGE="validate"
-# 任意阶段失败（含 die 的显式 exit）都落一条 FAILED 状态，记录失败阶段
-on_exit() {
-  local rc=$?
-  if [ "$rc" -ne 0 ]; then set_state FAILED "${FAIL_STAGE:-unknown}" "部署失败（exit=$rc）"; fi
-}
-trap on_exit EXIT
 
 # --- 1. 拉取并校验镜像来源 ---
 APP_COMMIT="$(pull_and_verify_source "$IMAGE_REF" "应用")"
@@ -108,6 +100,7 @@ fi
 if [ "$MIG_KIND" = "digest" ]; then
   [ "${MIGRATE_IMAGE##*@}" = "$MIGRATE_IMAGE_DIGEST" ] || die "拉取到的迁移 digest 与目标不一致"
 fi
+require_production_digest_refs "$IMAGE_REF" "$MIGRATE_IMAGE"
 
 DEPLOY_COMMIT="${APP_COMMIT:-${MANIFEST_COMMIT:-}}"
 if [ -n "$MANIFEST" ]; then
@@ -124,7 +117,9 @@ fi
 CI_URL="$(verify_ci_success "$DEPLOY_COMMIT")" || die "commit $DEPLOY_COMMIT 未通过 CI，拒绝部署"
 log "CI 运行: $CI_URL"
 
-# --- 3. 整个事务内固定镜像变量（R10/R12）---
+# --- 3. 整个事务内固定镜像变量（R10/R12/R19）---
+# 目标镜像只通过当前进程环境变量传递给 compose，**验收前不写 images.env**：
+# 一旦写入，宿主机重启或后续手工 `compose up` 就会把未验收的镜像当成正式版本。
 APP_IMAGE="$IMAGE_REF"
 export APP_IMAGE MIGRATE_IMAGE
 
@@ -132,14 +127,26 @@ CURRENT_IMAGE="$(release_field current image)"
 CURRENT_DIGEST="$(release_field current digest)"
 log "部署前版本: ${CURRENT_IMAGE:-未记录} ${CURRENT_DIGEST:-}"
 
-# 事务开始时即持久化目标镜像引用：即使后续阶段失败或宿主机重启，
-# compose 也不会回退到旧版本（R12）
-persist_images "$APP_IMAGE" "$APP_IMAGE_DIGEST" "$MIGRATE_IMAGE" "$MIGRATE_IMAGE_DIGEST"
-
 if [ "$DRY_RUN" -eq 1 ]; then
-  log "dry-run：校验全部通过，未做任何变更"
+  log "dry-run：校验全部通过，未做任何变更（不写 deploy-state / images.env / release.json）"
+  log "  计划应用镜像: $APP_IMAGE ($APP_IMAGE_DIGEST)"
+  log "  计划迁移镜像: $MIGRATE_IMAGE ($MIGRATE_IMAGE_DIGEST)"
+  log "  计划 commit  : $DEPLOY_COMMIT"
   exit 0
 fi
+
+set_state PENDING "validate" "开始校验镜像与门禁"
+FAIL_STAGE="validate"
+# 任意阶段失败（含 die 的显式 exit）都落一条 FAILED 状态：
+# 记录目标版本、实际运行版本与迁移状态；**不写 release.json / images.env**，
+# 未验收的镜像绝不会被记为正式成功版本（R19）
+on_exit() {
+  local rc=$?
+  if [ "$rc" -ne 0 ]; then
+    MIGRATION_STATE="$(migration_state_summary 20 || printf 'unknown')"
+    set_state FAILED "${FAIL_STAGE:-unknown}" "部署失败（exit=$rc，迁移状态=${MIGRATION_STATE}）"
+  fi
+}
 
 # --- 4. 数据库就绪 + 角色初始化（角色必须先于迁移存在，备份也依赖数据库在线）---
 FAIL_STAGE="roles-bootstrap"
@@ -163,10 +170,13 @@ fi
 FAIL_STAGE="migrating"
 set_state MIGRATING "migrating" "执行数据库迁移：$MIGRATE_IMAGE"
 log "执行迁移: $MIGRATE_IMAGE"
+# 先确认数据库没有领先于本次目标版本的迁移，避免把旧 commit 部署到已升级的库
+assert_migration_history_not_ahead
 run_migrator "migrate deploy"
 
 # 迁移后补逐表授权（roles.sql 幂等，建表后再次执行才生效）
 ./scripts/db-bootstrap-roles.sh
+MIGRATION_STATE="applied"
 
 # --- 7. 启动应用 ---
 FAIL_STAGE="starting"
@@ -185,9 +195,10 @@ log "readyz 通过（数据库真实查询 + 业务表就绪）"
 RUNNING_ID="$(verify_running_image "$IMAGE_REF")"
 log "运行镜像 ID 校验通过: $RUNNING_ID"
 
-# --- 9. 持久化状态 ---
+# --- 9. 验收通过后才更新正式版本记录（R19）---
 persist_images "$APP_IMAGE" "$APP_IMAGE_DIGEST" "$MIGRATE_IMAGE" "$MIGRATE_IMAGE_DIGEST"
 write_release "$APP_IMAGE" "$APP_IMAGE_DIGEST" "$DEPLOY_COMMIT" "$CI_URL" "$MIGRATE_IMAGE" "$MIGRATE_IMAGE_DIGEST"
+MIGRATION_STATE="applied"
 set_state SUCCESS "completed" "部署成功"
 log "部署完成"
 log "  app      : $APP_IMAGE"

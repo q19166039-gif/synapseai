@@ -54,7 +54,11 @@ acquire_lock
 FAIL_STAGE="validate"
 on_exit() {
   local rc=$?
-  if [ "$rc" -ne 0 ]; then set_state FAILED "${FAIL_STAGE:-unknown}" "回滚失败（exit=$rc）"; fi
+  # dry-run 不得改动正式部署状态（R19）
+  if [ "$rc" -ne 0 ] && [ "$DRY_RUN" -eq 0 ]; then
+    MIGRATION_STATE="$(migration_state_summary 20 || printf 'unknown')"
+    set_state FAILED "${FAIL_STAGE:-unknown}" "回滚失败（exit=$rc，迁移状态=${MIGRATION_STATE}）"
+  fi
 }
 trap on_exit EXIT
 
@@ -63,12 +67,14 @@ if [ -z "$IMAGE_REF" ]; then
   IMAGE_REF="$(release_field previous image)"
   [ -n "$IMAGE_REF" ] || die "状态文件中没有可用的 previous 版本，请显式指定镜像引用"
   [ -n "$MIGRATE_IMAGE" ] || MIGRATE_IMAGE="$(release_field previous migrateImage)"
+  [ -n "$MIGRATE_IMAGE" ] || die "previous 记录缺少迁移镜像，无法校验 schema 兼容性，拒绝回滚"
   log "使用 state 中记录的 previous: $IMAGE_REF"
 fi
 [ -n "$MIGRATE_IMAGE" ] || die "必须提供 --migrate-image（或 previous 中记录的迁移镜像），否则无法校验 schema 兼容性，拒绝回滚"
 
 parse_app_image_ref "$IMAGE_REF" >/dev/null
 parse_migrate_image_ref "$MIGRATE_IMAGE" >/dev/null
+require_production_digest_refs "$IMAGE_REF" "$MIGRATE_IMAGE"
 
 APP_COMMIT="$(pull_and_verify_source "$IMAGE_REF" "应用")"
 MIG_COMMIT="$(pull_and_verify_source "$MIGRATE_IMAGE" "迁移")"
@@ -80,8 +86,10 @@ MIGRATE_IMAGE_DIGEST="$(resolve_image_digest "$MIGRATE_IMAGE")"
 log "回滚目标: $IMAGE_REF (digest $APP_IMAGE_DIGEST, commit ${APP_COMMIT:-未知})"
 
 if [ -n "$MANIFEST" ]; then
-  verify_release_manifest "$MANIFEST" "$APP_IMAGE_DIGEST" "$MIGRATE_IMAGE_DIGEST" "$APP_COMMIT" >/dev/null \
-    || die "发布清单校验失败：目标镜像与清单不对应"
+  MANIFEST_APP="$(MANIFEST_JSON="$(cat "$MANIFEST")" python3 -c 'import json,os;print(json.loads(os.environ["MANIFEST_JSON"]).get("commit",""))')"
+  [ -n "${APP_COMMIT:-}" ] || APP_COMMIT="$MANIFEST_APP"
+  verify_release_manifest "$MANIFEST" "$APP_IMAGE_DIGEST" "$MIGRATE_IMAGE_DIGEST" "${APP_COMMIT:-}" >/dev/null \
+    || die "发布清单校验失败：目标镜像与清单不对应（appDigest / migrateDigest / commit 必须齐全一致）"
 fi
 
 # 回滚与部署使用同一套 CI 门禁
