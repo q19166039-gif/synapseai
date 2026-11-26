@@ -106,8 +106,13 @@
 
 ## 隧道
 
-`synapseai-tunnel.service`（systemd，开机自启、失败自动重启）：
-`cloudflared tunnel run --token-file /etc/cloudflared/tunnel-token`（root:root 600）。
+由 `cloudflared.service`（systemd，开机自启、失败自动重启）托管，unit 模板见
+`deploy/systemd/cloudflared.service`，安装与回退步骤见 `deploy/systemd/README.md`。
+
+- 二进制：`/usr/local/bin/cloudflared`（2026.11.2）
+- Token：`/etc/cloudflared/tunnel-token`（root:root 600，只由 `--token-file` 读取）
+- 回源：Caddy `127.0.0.1:8000`
+- 同一时间只允许一个连接器进程；切换托管方式前必须先停旧进程
 
 ## 禁止
 
