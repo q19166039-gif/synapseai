@@ -36,18 +36,23 @@ export async function checkDatabase(timeoutMs = DEFAULT_TIMEOUT_MS): Promise<Dat
 
     const connectivity = race(client.$queryRaw`SELECT 1`);
 
-    // 单条查询同时验证迁移表存在且七张业务表可访问；任一缺失则 schemaReady=false
+    // 单条查询同时验证七张业务表与迁移记录表是否存在；
+    // 用 to_regclass（catalog 解析）而不是 information_schema.tables：
+    // information_schema 会按当前账户权限过滤，应用账户对 _prisma_migrations
+    // 没有任何权限（R08 故意如此），用 information_schema 会永远判为未就绪。
     const schema = race(
-      client.$queryRaw<Array<{ present: bigint | number; migrations: bigint | number }>>`
-        SELECT (
-          SELECT count(*) FROM information_schema.tables
-          WHERE table_schema = 'public'
-            AND table_name IN ('users','sessions','posts','categories','tags','post_tags','audit_logs')
-        ) AS present,
-        (
-          SELECT count(*) FROM information_schema.tables
-          WHERE table_schema = 'public' AND table_name = '_prisma_migrations'
-        ) AS migrations
+      client.$queryRaw<Array<{ present: number; migrations: number }>>`
+        SELECT
+          num_nonnulls(
+            to_regclass('public.users'),
+            to_regclass('public.sessions'),
+            to_regclass('public.posts'),
+            to_regclass('public.categories'),
+            to_regclass('public.tags'),
+            to_regclass('public.post_tags'),
+            to_regclass('public.audit_logs')
+          ) AS present,
+          num_nonnulls(to_regclass('public._prisma_migrations')) AS migrations
       `,
     );
 
@@ -60,7 +65,7 @@ export async function checkDatabase(timeoutMs = DEFAULT_TIMEOUT_MS): Promise<Dat
       const [, schemaRows] = (await Promise.race([
         Promise.all([connectivity, schema]),
         timeout,
-      ])) as [unknown, Array<{ present: bigint | number; migrations: bigint | number }>];
+      ])) as [unknown, Array<{ present: number; migrations: number }>];
       const row = schemaRows[0];
       const schemaReady = Number(row?.present ?? 0) === 7 && Number(row?.migrations ?? 0) >= 1;
       return { ok: schemaReady, latencyMs: Date.now() - startedAt, schemaReady };
