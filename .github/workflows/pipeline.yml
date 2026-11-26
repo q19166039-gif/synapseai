@@ -166,27 +166,234 @@ jobs:
       - name: 部署/回滚脚本语法检查
         run: |
           sudo apt-get update && sudo apt-get install -y shellcheck
-          shellcheck -S warning scripts/lib.sh scripts/deploy.sh scripts/rollback.sh scripts/backup.sh scripts/restore.sh || true
+          shellcheck -S warning scripts/lib.sh scripts/deploy.sh scripts/rollback.sh scripts/backup.sh scripts/restore.sh scripts/db-bootstrap-roles.sh || true
           bash -n scripts/deploy.sh
           bash -n scripts/rollback.sh
           bash -n scripts/lib.sh
+          bash -n scripts/db-bootstrap-roles.sh
 
-  image-build:
-    name: Image Build (PR, 不推送)
-    if: github.event_name == 'pull_request'
+  integration:
+    name: PostgreSQL 集成测试
     runs-on: ubuntu-24.04
+    services:
+      postgres:
+        image: postgres:17-alpine@sha256:f9cf3e1f0066f0eb0c48707d864f0ac5941e9ff454a072077d97a4d278d07d73
+        env:
+          POSTGRES_USER: synapseai
+          POSTGRES_PASSWORD: integration-test-password
+          POSTGRES_DB: synapseai_test
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U synapseai -d synapseai_test"
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 10
+    env:
+      DATABASE_URL: postgresql://synapseai:integration-test-password@127.0.0.1:5432/synapseai_test?schema=public
+      INTEGRATION_TEST_DB: "1"
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+      - uses: pnpm/action-setup@a7487c7e89a18df4991f7f222e4898a00d66ddda # v4.1.0
+        with:
+          version: ${{ env.PNPM_VERSION }}
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+          cache: pnpm
+      - run: pnpm install --frozen-lockfile
+      - name: 应用迁移（migrate deploy）
+        run: pnpm db:deploy
+      - name: 迁移状态
+        run: pnpm db:status
+      - name: 幂等种子（连续两次）
+        run: |
+          pnpm db:seed
+          pnpm db:seed
+      - name: 集成测试（真实 PostgreSQL）
+        run: pnpm test:integration
+
+  db-roles:
+    name: 数据库角色与权限分离
+    runs-on: ubuntu-24.04
+    services:
+      postgres:
+        image: postgres:17-alpine@sha256:f9cf3e1f0066f0eb0c48707d864f0ac5941e9ff454a072077d97a4d278d07d73
+        env:
+          POSTGRES_USER: synapseai
+          POSTGRES_PASSWORD: root-test-password
+          POSTGRES_DB: synapseai_test
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U synapseai -d synapseai_test"
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 10
+    env:
+      ADMIN_DATABASE_URL: postgresql://synapseai:root-test-password@127.0.0.1:5432/synapseai_test?schema=public
+      DATABASE_URL: postgresql://synapseai:root-test-password@127.0.0.1:5432/synapseai_test?schema=public
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+      - uses: pnpm/action-setup@a7487c7e89a18df4991f7f222e4898a00d66ddda # v4.1.0
+        with:
+          version: ${{ env.PNPM_VERSION }}
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+          cache: pnpm
+      - name: 安装 psql 客户端
+        run: sudo apt-get update && sudo apt-get install -y postgresql-client
+      - run: pnpm install --frozen-lockfile
+      - name: 先应用迁移（建立业务表）
+        run: pnpm db:deploy
+      - name: 创建角色并授权
+        run: |
+          psql "$ADMIN_DATABASE_URL" \
+            -v ON_ERROR_STOP=1 \
+            -v app_password='app-role-test-password' \
+            -v migrator_password='migrator-role-test-password' \
+            -f scripts/postgres/roles.sql
+      - name: 应用账户可读写业务表
+        run: |
+          psql "postgresql://synapseai_app:app-role-test-password@127.0.0.1:5432/synapseai_test" \
+            -v ON_ERROR_STOP=1 -c "SELECT count(*) FROM users;"
+      - name: 应用账户不能建表（DDL 被拒）
+        run: |
+          set +e
+          psql "postgresql://synapseai_app:app-role-test-password@127.0.0.1:5432/synapseai_test" \
+            -c "CREATE TABLE should_not_exist(id int);" 2>&1 | tee /tmp/ddl.log
+          status=${PIPESTATUS[0]}
+          if [ "$status" -eq 0 ]; then
+            echo "安全失败：应用账户竟然可以建表"; exit 1
+          fi
+          grep -qi "permission denied" /tmp/ddl.log || { echo "未出现预期的 permission denied"; exit 1; }
+          echo "OK：应用账户无 DDL 权限"
+      - name: 迁移账户可建表（DDL 允许）
+        run: |
+          psql "postgresql://synapseai_migrator:migrator-role-test-password@127.0.0.1:5432/synapseai_test" \
+            -v ON_ERROR_STOP=1 -c "CREATE TABLE migrator_ddl_probe(id int); DROP TABLE migrator_ddl_probe;"
+
+  restore-drill:
+    name: 备份恢复演练（独立测试库）
+    runs-on: ubuntu-24.04
+    services:
+      postgres:
+        image: postgres:17-alpine@sha256:f9cf3e1f0066f0eb0c48707d864f0ac5941e9ff454a072077d97a4d278d07d73
+        env:
+          POSTGRES_USER: synapseai
+          POSTGRES_PASSWORD: drill-test-password
+          POSTGRES_DB: synapseai_drill_src
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U synapseai -d synapseai_drill_src"
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 10
+    env:
+      DATABASE_URL: postgresql://synapseai:drill-test-password@127.0.0.1:5432/synapseai_drill_src?schema=public
+      PGHOST: 127.0.0.1
+      PGUSER: synapseai
+      PGPASSWORD: drill-test-password
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+      - uses: pnpm/action-setup@a7487c7e89a18df4991f7f222e4898a00d66ddda # v4.1.0
+        with:
+          version: ${{ env.PNPM_VERSION }}
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+          cache: pnpm
+      - run: pnpm install --frozen-lockfile
+      - name: 演练前建表（迁移）
+        run: pnpm db:deploy
+      - name: 执行备份恢复演练（源库只读、目标为独立库）
+        run: bash scripts/db-restore-drill.sh --source synapseai_drill_src --target synapseai_drill_tgt --mode container
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        if: always()
+        with:
+          name: restore-drill-dumps
+          path: backups/drill/
+          retention-days: 14
+
+  arm64-runtime:
+    name: ARM64 真实容器验证
+    runs-on: ubuntu-24.04
+    services:
+      postgres:
+        image: postgres:17-alpine@sha256:f9cf3e1f0066f0eb0c48707d864f0ac5941e9ff454a072077d97a4d278d07d73
+        env:
+          POSTGRES_USER: synapseai
+          POSTGRES_PASSWORD: arm64-test-password
+          POSTGRES_DB: synapseai_test
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U synapseai -d synapseai_test"
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 10
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
       - uses: docker/setup-qemu-action@29109295f81e9208d7d86ff1c6c12d2833863392 # v3.6.0
       - uses: docker/setup-buildx-action@e468171a9de216ec08956ac3ada2f0791b6bd435 # v3.11.1
-      - name: Build linux/arm64 image (no push)
+      - name: 构建 linux/arm64 应用镜像（不推送）
         uses: docker/build-push-action@263435318d21b8e681c14492fe198d362a7d2c83 # v6.18.0
         with:
           context: .
+          target: runner
           platforms: linux/arm64
-          push: false
+          load: true
+          tags: synapseai:arm64
           cache-from: type=gha,scope=app
           cache-to: type=gha,mode=max,scope=app
+      - name: 构建 linux/arm64 迁移镜像（不推送）
+        uses: docker/build-push-action@263435318d21b8e681c14492fe198d362a7d2c83 # v6.18.0
+        with:
+          context: .
+          target: migrator
+          platforms: linux/arm64
+          load: true
+          tags: synapseai:arm64-migrate
+          cache-from: type=gha,scope=migrator
+          cache-to: type=gha,mode=max,scope=migrator
+      - name: 校验实际架构（不能只用 inspect 代替运行测试）
+        run: |
+          docker image inspect synapseai:arm64 --format '{{.Architecture}}'
+          docker image inspect synapseai:arm64-migrate --format '{{.Architecture}}'
+      - name: ARM64 容器内执行迁移
+        run: |
+          docker run --rm --network host \
+            -e DATABASE_URL="postgresql://synapseai:arm64-test-password@127.0.0.1:5432/synapseai_test?schema=public" \
+            synapseai:arm64-migrate pnpm prisma migrate deploy
+      - name: ARM64 容器内冒烟（初始化/认证/SELECT 1/业务表/事务）
+        run: |
+          docker run --rm --network host \
+            -e DATABASE_URL="postgresql://synapseai:arm64-test-password@127.0.0.1:5432/synapseai_test?schema=public" \
+            -e NODE_ENV=production \
+            synapseai:arm64-migrate pnpm db:smoke | tee /tmp/arm64-smoke.log
+      - name: ARM64 应用容器 readyz 真实查询
+        run: |
+          set -euo pipefail
+          docker run -d --name arm64-app --network host \
+            -e DATABASE_URL="postgresql://synapseai:arm64-test-password@127.0.0.1:5432/synapseai_test?schema=public" \
+            -e NODE_ENV=production \
+            synapseai:arm64
+          for i in $(seq 1 30); do
+            if curl -fsS http://127.0.0.1:3000/api/readyz > /tmp/readyz.json 2>/dev/null; then break; fi
+            sleep 2
+          done
+          cat /tmp/readyz.json
+          grep -q '"status":"ready"' /tmp/readyz.json
+          docker logs arm64-app | tail -n 20
+          docker rm -f arm64-app
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        if: always()
+        with:
+          name: arm64-runtime-evidence
+          path: /tmp/arm64-smoke.log
+          retention-days: 30
 
   publish:
     name: Publish ARM64 Image
@@ -195,7 +402,7 @@ jobs:
     if: |
       (github.event_name == 'push' && github.ref == 'refs/heads/main') ||
       (github.event_name == 'workflow_dispatch' && inputs.publish && github.ref == 'refs/heads/main')
-    needs: [quality, e2e, secret-scan, audit, caddy-validate, compose-validate]
+    needs: [quality, e2e, secret-scan, audit, caddy-validate, compose-validate, integration, db-roles, restore-drill, arm64-runtime]
     runs-on: ubuntu-24.04
     permissions:
       contents: read
@@ -226,6 +433,21 @@ jobs:
             org.opencontainers.image.version=${{ github.sha }}
           cache-from: type=gha,scope=app
           cache-to: type=gha,mode=max,scope=app
+      - name: Build and push linux/arm64 迁移镜像
+        id: build-migrate
+        uses: docker/build-push-action@263435318d21b8e681c14492fe198d362a7d2c83 # v6.18.0
+        with:
+          context: .
+          target: migrator
+          platforms: linux/arm64
+          push: true
+          tags: ghcr.io/${{ github.repository }}:${{ github.sha }}-migrate
+          labels: |
+            org.opencontainers.image.source=https://github.com/${{ github.repository }}
+            org.opencontainers.image.revision=${{ github.sha }}
+            org.opencontainers.image.version=${{ github.sha }}
+          cache-from: type=gha,scope=migrator
+          cache-to: type=gha,mode=max,scope=migrator
       - name: 发布记录（commit / digest / 本次 CI 运行地址）
         run: |
           set -euo pipefail
@@ -234,6 +456,8 @@ jobs:
             "commit": "${GITHUB_SHA}",
             "appImage": "ghcr.io/${GITHUB_REPOSITORY}:${GITHUB_SHA}",
             "appDigest": "${{ steps.build-app.outputs.digest }}",
+            "migrateImage": "ghcr.io/${GITHUB_REPOSITORY}:${GITHUB_SHA}-migrate",
+            "migrateDigest": "${{ steps.build-migrate.outputs.digest }}",
             "ciRunUrl": "${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}"
           }
           EOF
@@ -246,6 +470,8 @@ jobs:
             echo "| commit | \`${GITHUB_SHA}\` |"
             echo "| app 镜像 | \`ghcr.io/${GITHUB_REPOSITORY}:${GITHUB_SHA}\` |"
             echo "| app digest | \`${{ steps.build-app.outputs.digest }}\` |"
+            echo "| migrate 镜像 | \`ghcr.io/${GITHUB_REPOSITORY}:${GITHUB_SHA}-migrate\` |"
+            echo "| migrate digest | \`${{ steps.build-migrate.outputs.digest }}\` |"
             echo "| CI 运行 | ${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID} |"
           } >> "$GITHUB_STEP_SUMMARY"
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
