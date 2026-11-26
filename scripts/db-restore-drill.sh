@@ -51,6 +51,7 @@ if [ "$MODE" = "compose" ]; then
   # 从 .env 读取超级用户（只用于演练，不打印）
   PGUSER_="$(grep -E '^POSTGRES_USER=' "$ENV_FILE" | tail -n1 | cut -d= -f2-)"
   dump() { compose exec -T postgres pg_dump -U "$PGUSER_" -Fc -d "$1"; }
+  restore() { compose exec -T postgres pg_restore -U "$PGUSER_" -d "$1" --no-owner --no-privileges; }
   query() { compose exec -T postgres psql -v ON_ERROR_STOP=1 -U "$PGUSER_" -d "$1" -At -c "$2"; }
   admin() { compose exec -T postgres psql -v ON_ERROR_STOP=1 -U "$PGUSER_" -d postgres -c "$1" >/dev/null; }
   create_target() { admin "DROP DATABASE IF EXISTS \"$TARGET_DB\";"; admin "CREATE DATABASE \"$TARGET_DB\";"; }
@@ -62,6 +63,7 @@ elif [ "$MODE" = "direct" ]; then
   export PGPASSWORD
   PGPORT="${PGPORT:-5432}"
   dump() { pg_dump -h "$PGHOST" -p "$PGPORT" -U "$PGUSER" -Fc -d "$1"; }
+  restore() { pg_restore -h "$PGHOST" -p "$PGPORT" -U "$PGUSER" -d "$1" --no-owner --no-privileges; }
   query() { psql -h "$PGHOST" -p "$PGPORT" -U "$PGUSER" -d "$1" -At -v ON_ERROR_STOP=1 -c "$2"; }
   admin() { psql -h "$PGHOST" -p "$PGPORT" -U "$PGUSER" -d postgres -c "$1" >/dev/null; }
   create_target() { drop_target; admin "CREATE DATABASE \"$TARGET_DB\";"; }
@@ -75,6 +77,9 @@ elif [ "$MODE" = "container" ]; then
   PG_IMAGE="${PG_IMAGE:-postgres:17-alpine}"
   pgc() { docker run --rm -i --network host -e "PGPASSWORD=$PGPASSWORD" "$PG_IMAGE" "$@"; }
   dump() { pgc pg_dump -h "$PGHOST" -p "$PGPORT" -U "$PGUSER" -Fc -d "$1"; }
+  # 恢复必须与备份使用同一版本客户端：归档格式随 PG 小版本升级，宿主 pg_restore 过旧会报
+  # "unsupported version in file header"
+  restore() { pgc pg_restore -h "$PGHOST" -p "$PGPORT" -U "$PGUSER" -d "$1" --no-owner --no-privileges; }
   query() { pgc psql -h "$PGHOST" -p "$PGPORT" -U "$PGUSER" -d "$1" -At -v ON_ERROR_STOP=1 -c "$2"; }
   admin() { pgc psql -h "$PGHOST" -p "$PGPORT" -U "$PGUSER" -d postgres -c "$1" >/dev/null; }
   create_target() { drop_target; admin "CREATE DATABASE \"$TARGET_DB\";"; }
@@ -121,11 +126,7 @@ log "备份完成：$DUMP（sha256=$DUMP_SHA）"
 
 # ---- 3. 恢复到独立库 ----
 create_target
-if [ "$MODE" = "compose" ]; then
-  compose exec -T postgres pg_restore -U "$PGUSER_" -d "$TARGET_DB" --no-owner --no-privileges < "$DUMP"
-else
-  pg_restore -h "$PGHOST" -p "$PGPORT" -U "$PGUSER" -d "$TARGET_DB" --no-owner --no-privileges < "$DUMP"
-fi
+restore "$TARGET_DB" < "$DUMP"
 log "恢复完成：$TARGET_DB"
 
 # ---- 4. 比较记录数与关键字段 ----

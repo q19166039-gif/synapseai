@@ -45,6 +45,7 @@ jobs:
           node-version: ${{ env.NODE_VERSION }}
           cache: pnpm
       - run: pnpm install --frozen-lockfile
+      - run: pnpm db:generate
       - run: pnpm lint
       - run: pnpm typecheck
       - run: pnpm test
@@ -64,6 +65,7 @@ jobs:
           node-version: ${{ env.NODE_VERSION }}
           cache: pnpm
       - run: pnpm install --frozen-lockfile
+      - run: pnpm db:generate
       - run: pnpm exec playwright install --with-deps chromium
       - run: pnpm build
       - run: pnpm test:e2e
@@ -202,6 +204,7 @@ jobs:
           node-version: ${{ env.NODE_VERSION }}
           cache: pnpm
       - run: pnpm install --frozen-lockfile
+      - run: pnpm db:generate
       - name: 应用迁移（migrate deploy）
         run: pnpm db:deploy
       - name: 迁移状态
@@ -231,7 +234,7 @@ jobs:
           --health-timeout 5s
           --health-retries 10
     env:
-      ADMIN_DATABASE_URL: postgresql://synapseai:root-test-password@127.0.0.1:5432/synapseai_test?schema=public
+      ADMIN_DATABASE_URL: postgresql://synapseai:root-test-password@127.0.0.1:5432/synapseai_test
       DATABASE_URL: postgresql://synapseai:root-test-password@127.0.0.1:5432/synapseai_test?schema=public
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
@@ -245,6 +248,7 @@ jobs:
       - name: 安装 psql 客户端
         run: sudo apt-get update && sudo apt-get install -y postgresql-client
       - run: pnpm install --frozen-lockfile
+      - run: pnpm db:generate
       - name: 先应用迁移（建立业务表）
         run: pnpm db:deploy
       - name: 创建角色并授权
@@ -306,6 +310,7 @@ jobs:
           node-version: ${{ env.NODE_VERSION }}
           cache: pnpm
       - run: pnpm install --frozen-lockfile
+      - run: pnpm db:generate
       - name: 演练前建表（迁移）
         run: pnpm db:deploy
       - name: 执行备份恢复演练（源库只读、目标为独立库）
