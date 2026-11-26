@@ -1,0 +1,107 @@
+# 生产环境编排（不可变镜像 + 无本地构建入口）
+#
+# 与 compose.yaml 的区别（R03）:
+#  - 不允许 build：镜像必须来自 GHCR，且必须显式指定 digest（推荐）或 commit tag
+#  - 不允许缺省：APP_IMAGE 缺失即拒绝启动（不提供任何默认可变标签）
+#  - 基础镜像（postgres / caddy）固定版本并锁定 digest，避免上游 tag 漂移
+#  - 增加 pids_limit 与 no-new-privileges
+#
+# 用法：
+#   APP_IMAGE=ghcr.io/q19166039-gif/synapseai@sha256:... docker compose -f compose.prod.yaml up -d
+# 正常部署请走 scripts/deploy.sh（会校验 CI 状态、镜像来源与 digest）
+name: synapseai
+
+services:
+  postgres:
+    # postgres 17-alpine (linux/arm64 可用)，digest 见 docs/DEPLOYMENT.md 记录表
+    image: postgres:17-alpine@sha256:f9cf3e1f0066f0eb0c48707d864f0ac5941e9ff454a072077d97a4d278d07d73
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:-synapseai}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?set in .env}
+      POSTGRES_DB: ${POSTGRES_DB:-synapseai}
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U $${POSTGRES_USER} -d $${POSTGRES_DB}"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 15s
+    logging:
+      driver: json-file
+      options: { max-size: "10m", max-file: "3" }
+    mem_limit: 1g
+    cpus: "1.0"
+    pids_limit: 256
+    security_opt: ["no-new-privileges:true"]
+
+  app:
+    image: ${APP_IMAGE:?必须显式指定 APP_IMAGE（ghcr.io/...@sha256:... 或 :commit-sha），禁止使用可变标签}
+    restart: unless-stopped
+    environment:
+      NODE_ENV: production
+      DATABASE_URL: ${DATABASE_URL:?set in .env}
+    depends_on:
+      postgres:
+        condition: service_healthy
+    expose:
+      - "3000"
+    healthcheck:
+      test: ["CMD-SHELL", "wget -qO- http://127.0.0.1:3000/api/healthz >/dev/null 2>&1 || exit 1"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 30s
+    logging:
+      driver: json-file
+      options: { max-size: "10m", max-file: "3" }
+    mem_limit: 1g
+    cpus: "1.0"
+    pids_limit: 256
+    security_opt: ["no-new-privileges:true"]
+
+  caddy:
+    # caddy 2.10-alpine (linux/arm64 可用)
+    image: caddy:2.10-alpine@sha256:4c6e91c6ed0e2fa03efd5b44747b625fec79bc9cd06ac5235a779726618e530d
+    restart: unless-stopped
+    ports:
+      - "127.0.0.1:8000:8000"
+    volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy_data:/data
+      - caddy_config:/config
+    depends_on:
+      app:
+        condition: service_healthy
+    logging:
+      driver: json-file
+      options: { max-size: "10m", max-file: "3" }
+    mem_limit: 256m
+    pids_limit: 128
+    security_opt: ["no-new-privileges:true"]
+    cap_drop: ["ALL"]
+
+  # 一次性迁移任务：与应用启动完全分离，只在 deploy.sh / rollback.sh 中以
+  # `--profile tools run --rm migrator` 方式调用，平时不参与 up。
+  migrator:
+    image: ${MIGRATE_IMAGE:?需要 MIGRATE_IMAGE（<commit>-migrate 镜像，digest 或 commit tag）}
+    profiles: ["tools"]
+    restart: "no"
+    environment:
+      NODE_ENV: production
+      DATABASE_URL: ${MIGRATION_DATABASE_URL:-${DATABASE_URL:?set in .env}}
+    depends_on:
+      postgres:
+        condition: service_healthy
+    logging:
+      driver: json-file
+      options: { max-size: "10m", max-file: "3" }
+    mem_limit: 512m
+    pids_limit: 128
+    security_opt: ["no-new-privileges:true"]
+
+volumes:
+  pgdata:
+  caddy_data:
+  caddy_config:

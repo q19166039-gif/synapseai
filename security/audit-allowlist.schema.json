@@ -1,0 +1,21 @@
+{
+  "说明": "生产依赖高危漏洞豁免登记表（R06）。每条必须同时具备 reason（>=10 字）与 expires（YYYY-MM-DD，过期即失效）。禁止把全部漏洞一次性豁免。",
+  "type": "object",
+  "required": ["entries"],
+  "properties": {
+    "entries": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": ["module", "reason", "expires"],
+        "properties": {
+          "module": { "type": "string" },
+          "advisory": { "type": "string" },
+          "reason": { "type": "string", "minLength": 10 },
+          "expires": { "type": "string", "pattern": "^\\d{4}-\\d{2}-\\d{2}$" },
+          "owner": { "type": "string" }
+        }
+      }
+    }
+  }
+}

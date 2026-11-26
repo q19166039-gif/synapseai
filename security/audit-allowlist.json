@@ -1,0 +1,4 @@
+{
+  "$schema": "./audit-allowlist.schema.json",
+  "entries": []
+}

@@ -6,14 +6,14 @@
 
 - `main` 为稳定分支，禁止强制推送。
 - 功能开发走 `feature/*` 分支，一项任务一个独立 commit，通过 PR 合并。
-- 合并前必须通过 CI（lint / typecheck / vitest / build / e2e / 密钥扫描）与代码评审。
+- 合并前必须通过 `.github/workflows/pipeline.yml` 全部必需检查（lint / typecheck / vitest / build / e2e / 密钥扫描 / 依赖审计 / Caddyfile / 编排静态校验）与代码评审。
 
 ## 禁止
 
 - 提交 `.env`、真实数据库、Token、私钥、日志、附件私密数据。
 - 修改或重启大阪服务器的 `sing-box.service`（家庭代理依赖）。
 - 在大阪服务器上执行 Next.js 生产构建（构建在 CI 完成）。
-- 使用 `latest` 标签部署；部署必须使用 commit SHA 或镜像 digest。
+- 使用 `latest` 等可变标签部署；生产必须使用完整镜像 digest（compose.prod.yaml + deploy.sh 强制）。
 - 以静态假数据掩盖未实现功能；为通过测试而弱化安全限制。
 
 ## 约定

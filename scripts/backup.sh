@@ -5,7 +5,7 @@ cd "$(dirname "$0")/.."
 STAMP=$(date -u +%Y%m%dT%H%M%SZ)
 OUT="backups/${STAMP}"
 mkdir -p "$OUT"
-docker compose exec -T postgres sh -c 'pg_dump -U "$POSTGRES_USER" -d "$POSTGRES_DB" -Fc' > "$OUT/db.dump"
+docker compose -f "${COMPOSE_FILE:-compose.yaml}" exec -T postgres sh -c 'pg_dump -U "$POSTGRES_USER" -d "$POSTGRES_DB" -Fc' > "$OUT/db.dump"
 tar czf "$OUT/volumes.tar.gz" -C data . 2>/dev/null || true
 [ -s "$OUT/db.dump" ] || { echo "备份失败：db.dump 为空"; exit 1; }
 sha256sum "$OUT"/* > "$OUT/SHA256SUMS"

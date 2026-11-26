@@ -12,3 +12,10 @@ blob-report/
 .DS_Store
 next-env.d.ts
 tsconfig.tsbuildinfo
+# Prisma 生成物（构建时生成，不提交）
+src/generated/
+# 部署状态文件（含版本记录，服务器本地保留）
+state/
+# 备份产物
+backups/
+audit-reports/
