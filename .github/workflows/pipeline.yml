@@ -443,7 +443,9 @@ jobs:
           tar -c --exclude=.git --exclude=state --exclude=.env . | tar -x -C /tmp/drill-bad
           mkdir -p /tmp/drill-bad/prisma/migrations/20990101000000_drill_fail
           echo "SELECT definitely_invalid_sql_syntax;" > /tmp/drill-bad/prisma/migrations/20990101000000_drill_fail/migration.sql
-          docker build --target migrator -t drill-bad-migrate /tmp/drill-bad
+          docker build --target migrator -t drill-bad-migrate \
+            --label "org.opencontainers.image.revision=${SHA}" \
+            --label "org.opencontainers.image.source=${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}" /tmp/drill-bad
           docker tag drill-bad-migrate "${IMG}:${SHA}-migrate"
           RUNNING_BEFORE=$(docker compose -f compose.prod.yaml --env-file .env --env-file state/images.env ps -q app | xargs -r docker inspect --format '{{.Image}}')
           if ./scripts/deploy.sh "${IMG}:${SHA}" --migrate-image "${IMG}:${SHA}-migrate" --test-mode > /tmp/migrate-fail.log 2>&1; then
