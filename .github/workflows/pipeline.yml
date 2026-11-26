@@ -480,7 +480,9 @@ jobs:
           assert st["stage"] in {"migrating", "roles-bootstrap"}, st
           assert st["migration"]["status"] in {"applied", "pending", "error", "unknown"}, st
           assert st["target"]["app"]["ref"], st
-          assert st["running"]["appIsTarget"] is False, st
+          # 迁移失败时不得替换运行中的应用：状态里记录的运行镜像必须与失败前一致
+          # （重复部署同一版本时 appIsTarget 可能为 true，因此不能用它判断"未替换"）
+          assert st["running"]["app"]["imageId"] == before, (st, before)
           print("OK：迁移失败记录为 FAILED，阶段=" + st["stage"] + "，迁移状态=" + st["migration"]["status"])
           print("失败时运行中的应用镜像仍为：" + before)
           PY
