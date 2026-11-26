@@ -82,7 +82,7 @@ CI 验证（`db-roles` job）：新建库 → 超级用户初始化角色 → mi
   - `publishPost` 状态机：`DRAFT→PUBLISHED` 写 `publishedAt`；`PUBLISHED` 重复发布幂等（不重置时间）；`ARCHIVED→PUBLISHED` 保留首发时间；其他状态抛 `PostTransitionError`
   - `archivePost` 只允许 `PUBLISHED→ARCHIVED`
   - 分页排序 `isPinned DESC, publishedAt DESC, id ASC`（唯一字段兜底），count 与 findMany 在同一 `RepeatableRead` 事务内
-- `src/server/db/health.ts`：`SELECT 1` + `information_schema` 统计（7 张业务表是否齐全、`_prisma_migrations` 是否存在），`schemaReady` 为假时 readyz 返回 503
+- `src/server/db/health.ts`：`SELECT 1` + `to_regclass` 统计（7 张业务表是否齐全、`_prisma_migrations` 是否存在），`schemaReady` 为假时 readyz 返回 503。这里必须用 `to_regclass`（catalog 解析）而不是 `information_schema.tables`：后者按当前账户权限过滤，应用账户对 `_prisma_migrations` 无任何权限（R08 故意如此），用 `information_schema` 会让生产环境 readyz 永久 503
 - `src/server/db/errors.ts`：Prisma 错误码 → 稳定语义错误，不透出 SQL
 - `src/lib/validation.ts`：zod 输入校验（slug、分页、状态、UUID）
 

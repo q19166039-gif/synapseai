@@ -43,8 +43,8 @@
 5. 部署锁 `/var/lock/synapseai-deploy.lock`（`flock`）防并发
 6. `APP_IMAGE` / `MIGRATE_IMAGE` 在**整个事务内**固定并 `export`，最终写入 `state/images.env`；后续 compose 命令与重启都读这份文件，不会回到旧版本（R12）
 7. 生产必须显式配置 `MIGRATION_DATABASE_URL`（迁移账户），**禁止回退到应用账户连接串**（R11）
-8. 迁移前强制 `scripts/backup.sh`；**生产环境 `--skip-backup` 直接拒绝**（R14）
-9. 角色初始化：`compose up -d postgres` → `db-bootstrap-roles.sh`（建角色/schema 权限）→ `migrate deploy` → 再次 `db-bootstrap-roles.sh` 补逐表授权（脚本幂等）
+8. 迁移前强制 `scripts/backup.sh`；**生产环境 `--skip-backup` 直接拒绝**（R14）。备份排在「起库 + 首次角色初始化」之后、迁移之前（首次部署时 `pg_dump` 需要 postgres 容器已就绪）
+9. 角色初始化：`compose up -d postgres` → 等 `pg_isready` → `db-bootstrap-roles.sh`（建角色/库级权限）→ `migrate deploy` → 再次 `db-bootstrap-roles.sh` 补逐表授权（脚本幂等；首次无表时逐表授权由 `to_regclass` 跳过）
 10. 迁移以一次性镜像执行（`prisma migrate deploy` 直连 Node CLI，不运行时下载 pnpm），与应用启动分离
 11. 状态机 `PENDING → MIGRATING → STARTING → VERIFYING → SUCCESS/FAILED`，每次转换写入 `state/deploy-state.json` 与历史；失败记录失败阶段与实际运行版本（R14）
 12. 部署后等待 `healthz`，再在容器内探测 `readyz`（真实查询 + **业务表/schema 就绪**），最后校验容器实际镜像 ID 与目标一致
