@@ -371,13 +371,13 @@ jobs:
         run: |
           docker run --rm --network host \
             -e DATABASE_URL="postgresql://synapseai:arm64-test-password@127.0.0.1:5432/synapseai_test?schema=public" \
-            synapseai:arm64-migrate pnpm prisma migrate deploy
+            synapseai:arm64-migrate node node_modules/prisma/build/index.js migrate deploy
       - name: ARM64 容器内冒烟（初始化/认证/SELECT 1/业务表/事务）
         run: |
           docker run --rm --network host \
             -e DATABASE_URL="postgresql://synapseai:arm64-test-password@127.0.0.1:5432/synapseai_test?schema=public" \
             -e NODE_ENV=production \
-            synapseai:arm64-migrate pnpm db:smoke | tee /tmp/arm64-smoke.log
+            synapseai:arm64-migrate node node_modules/tsx/dist/cli.mjs prisma/smoke.ts | tee /tmp/arm64-smoke.log
       - name: ARM64 应用容器 readyz 真实查询
         run: |
           set -euo pipefail

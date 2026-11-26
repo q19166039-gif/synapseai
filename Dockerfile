@@ -60,6 +60,9 @@ CMD ["node", "server.js"]
 # ---------------------------------------------------------------------------
 FROM node:${NODE_VERSION}-alpine AS migrator
 ENV NODE_ENV=production PNPM_HOME=/pnpm PATH=/pnpm:$PATH
+# USER 1001 没有自己的 home 目录，corepack/pnpm 会把缓存写进 $HOME，
+# 未设置时会退化到 / 导致 EACCES: mkdir '/.cache/node/corepack'
+ENV HOME=/tmp
 RUN corepack enable && apk add --no-cache libc6-compat
 WORKDIR /app
 COPY --from=deps /app/node_modules ./node_modules
@@ -68,4 +71,5 @@ COPY prisma ./prisma
 COPY --from=prisma-client /app/src/generated ./src/generated
 RUN chown -R 1001:1001 /app
 USER 1001:1001
-CMD ["pnpm", "prisma", "migrate", "deploy"]
+# 直接调用 Prisma CLI 入口，不依赖运行时再经 corepack 下载 pnpm
+CMD ["node", "node_modules/prisma/build/index.js", "migrate", "deploy"]
