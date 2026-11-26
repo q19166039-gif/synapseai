@@ -460,7 +460,8 @@ jobs:
           import json
           st = json.load(open("state/deploy-state.json"))
           assert st["status"] == "SUCCESS", st
-          assert st["stage"] == "completed", st
+          # 2c 场景的 recover 会把阶段标记为 recovered，两者都代表"上一次已验收成功"
+          assert st["stage"] in {"completed", "recovered"}, st
           print("OK：被拒绝的部署未污染正式状态（仍为上一次 SUCCESS，阶段=" + st["stage"] + "）")
           PY
           sha256sum state/release.json state/images.env state/deploy-state.json > /tmp/state-after-reject.txt
