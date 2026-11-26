@@ -1,0 +1,21 @@
+[Unit]
+Description=Cloudflare Tunnel for SynapseAI 2.0 (blog.synapseai.dpdns.org)
+Documentation=https://github.com/q19166039-gif/synapseai/blob/main/deploy/systemd/README.md
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=root
+# Token 只从 root:root 600 的文件读取，不进入 unit、命令行参数或日志
+ExecStart=/usr/local/bin/cloudflared --loglevel info tunnel run --token-file /etc/cloudflared/tunnel-token
+Restart=always
+RestartSec=5
+TimeoutStopSec=30
+KillSignal=SIGTERM
+LimitNOFILE=65536
+NoNewPrivileges=true
+PrivateTmp=true
+
+[Install]
+WantedBy=multi-user.target
