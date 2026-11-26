@@ -45,6 +45,13 @@ MIGRATE_IMAGE="$(images_env_value MIGRATE_IMAGE)"
 [ -n "$MIGRATE_IMAGE" ] || die "state/images.env 缺少 MIGRATE_IMAGE，无法校验 schema 兼容性"
 export APP_IMAGE MIGRATE_IMAGE
 
+# 恢复后写状态时不能把 target/commit 清空：digest 取自 images.env，commit 取自
+# release.json，保证 deploy-state.json 与 release.json / images.env 仍然一致
+APP_IMAGE_DIGEST="$(images_env_value APP_IMAGE_DIGEST)"
+MIGRATE_IMAGE_DIGEST="$(images_env_value MIGRATE_IMAGE_DIGEST)"
+DEPLOY_COMMIT="$(release_field current commit)"
+export APP_IMAGE_DIGEST MIGRATE_IMAGE_DIGEST DEPLOY_COMMIT
+
 log "恢复目标: $APP_IMAGE"
 log "迁移镜像: $MIGRATE_IMAGE"
 [ "$DEPLOY_ENV" = "production" ] && require_production_digest_refs "$APP_IMAGE" "$MIGRATE_IMAGE" || true
