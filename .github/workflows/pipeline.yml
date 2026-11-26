@@ -395,6 +395,7 @@ jobs:
           rel = json.load(open("state/release.json"))
           assert st["status"] == "SUCCESS", st
           assert st["stage"] == "completed", st
+          assert st["running"]["appIsTarget"] is True, st
           cur = rel["current"]
           assert cur["image"] and cur["digest"], cur
           assert cur["migrateImage"] and cur["migrateDigest"], cur
