@@ -372,12 +372,15 @@ jobs:
           docker run --rm --network host \
             -e DATABASE_URL="postgresql://synapseai:arm64-test-password@127.0.0.1:5432/synapseai_test?schema=public" \
             synapseai:arm64-migrate node node_modules/prisma/build/index.js migrate deploy
-      - name: ARM64 容器内冒烟（初始化/认证/SELECT 1/业务表/事务）
+      - name: ARM64 容器内数据库运行检查（连接/业务表/事务/约束）
         run: |
+          set -euo pipefail
+          # 不用 tsx：esbuild 是平台相关二进制，在 BUILDPLATFORM(amd64) 安装后
+          # ARM64 容器内只有 @esbuild/linux-x64，会直接报平台不匹配。
           docker run --rm --network host \
             -e DATABASE_URL="postgresql://synapseai:arm64-test-password@127.0.0.1:5432/synapseai_test?schema=public" \
             -e NODE_ENV=production \
-            synapseai:arm64-migrate node node_modules/tsx/dist/cli.mjs prisma/smoke.ts | tee /tmp/arm64-smoke.log
+            synapseai:arm64-migrate node prisma/arm64-check.mjs | tee /tmp/arm64-smoke.log
       - name: ARM64 应用容器 readyz 真实查询
         run: |
           set -euo pipefail

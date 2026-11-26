@@ -77,5 +77,5 @@ tags  ──1:N── post_tags       (RESTRICT：被引用标签不能删除)
 ## 测试
 
 - 集成测试：`tests/integration/db.test.ts`（真实 PostgreSQL，覆盖迁移、约束、事务、分页、持久化、错误凭据 readyz）
-- ARM64 冒烟：`prisma/smoke.ts`（真实 arm64 容器内执行）
+- ARM64 运行检查：`prisma/arm64-check.mjs`（纯 JS + pg，无平台相关二进制，在真实 arm64 容器内执行）
 - 备份恢复演练：`scripts/db-restore-drill.sh`（独立库，禁止碰正式库）
