@@ -306,7 +306,7 @@ target = {
 }
 running = {
     "app": {"ref": os.environ.get("RUNNING_REF", ""), "imageId": os.environ.get("RUNNING_ID", "")},
-    "appIsTarget": bool(os.environ.get("RUNNING_ID")) and os.environ.get("RUNNING_ID") == os.environ.get("APP_IMAGE_DIGEST", ""),
+    "appIsTarget": bool(os.environ.get("RUNNING_ID")) and os.environ.get("RUNNING_ID") == os.environ.get("APP_DIGEST", ""),
 }
 state = {
     "status": os.environ["STATE_STATUS"],
