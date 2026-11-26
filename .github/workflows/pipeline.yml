@@ -253,6 +253,9 @@ jobs:
       ADMIN_DATABASE_URL: postgresql://synapseai:root-test-password@127.0.0.1:5432/synapseai_roles
       APP_DATABASE_URL: postgresql://synapseai_app:app-role-test-password@127.0.0.1:5432/synapseai_roles?schema=public
       MIGRATION_DATABASE_URL: postgresql://synapseai_migrator:migrator-role-test-password@127.0.0.1:5432/synapseai_roles?schema=public
+      # psql 不接受 ?schema= 查询参数，单独提供纯 URI
+      APP_PSQL_URL: postgresql://synapseai_app:app-role-test-password@127.0.0.1:5432/synapseai_roles
+      MIGRATOR_PSQL_URL: postgresql://synapseai_migrator:migrator-role-test-password@127.0.0.1:5432/synapseai_roles
       APP_DB_PASSWORD: app-role-test-password
       MIGRATOR_DB_PASSWORD: migrator-role-test-password
     steps:
@@ -304,7 +307,7 @@ jobs:
       - name: 6. 迁移账户对已有表执行 ALTER（证明对象所有权可用）
         run: |
           set -euo pipefail
-          psql "$MIGRATION_DATABASE_URL" -v ON_ERROR_STOP=1 -c "
+          psql "$MIGRATOR_PSQL_URL" -v ON_ERROR_STOP=1 -c "
             ALTER TABLE posts ADD COLUMN ci_role_probe text;
             ALTER TABLE posts DROP COLUMN ci_role_probe;"
       - name: 7. 迁移幂等（重复 deploy 必须无待应用迁移）
@@ -325,7 +328,7 @@ jobs:
         run: |
           set -euo pipefail
           set +e
-          psql "$APP_DATABASE_URL" -v ON_ERROR_STOP=1 -c "DELETE FROM _prisma_migrations WHERE 1=0" 2>&1 | tee /tmp/mig-tamper.log
+          psql "$APP_PSQL_URL" -v ON_ERROR_STOP=1 -c "DELETE FROM _prisma_migrations WHERE 1=0" 2>&1 | tee /tmp/mig-tamper.log
           status=${PIPESTATUS[0]}
           set -e
           if [ "$status" -eq 0 ]; then echo "安全失败：应用账户可访问 _prisma_migrations"; exit 1; fi
@@ -335,7 +338,7 @@ jobs:
         run: |
           set -euo pipefail
           set +e
-          psql "$APP_DATABASE_URL" -v ON_ERROR_STOP=1 -c "CREATE TABLE should_not_exist(id int);" 2>&1 | tee /tmp/ddl.log
+          psql "$APP_PSQL_URL" -v ON_ERROR_STOP=1 -c "CREATE TABLE should_not_exist(id int);" 2>&1 | tee /tmp/ddl.log
           status=${PIPESTATUS[0]}
           set -e
           if [ "$status" -eq 0 ]; then echo "安全失败：应用账户竟然可以建表"; exit 1; fi

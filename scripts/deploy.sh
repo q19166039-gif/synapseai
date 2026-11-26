@@ -137,7 +137,16 @@ if [ "$DRY_RUN" -eq 1 ]; then
   exit 0
 fi
 
-# --- 4. 迁移前备份（生产禁止跳过）---
+# --- 4. 数据库就绪 + 角色初始化（角色必须先于迁移存在，备份也依赖数据库在线）---
+FAIL_STAGE="roles-bootstrap"
+set_state MIGRATING "roles-bootstrap" "启动数据库并初始化角色"
+log "启动数据库并初始化角色"
+compose up -d postgres
+wait_service_healthy postgres 120
+./scripts/db-bootstrap-roles.sh
+
+# --- 5. 迁移前备份（生产禁止跳过）---
+FAIL_STAGE="backup"
 if [ "$SKIP_BACKUP" -eq 1 ]; then
   [ "$DEPLOY_ENV" != "production" ] || die "生产环境禁止 --skip-backup：迁移前必须完成备份"
   warn "已跳过迁移前备份（非生产环境，--skip-backup）"
@@ -145,14 +154,6 @@ else
   log "执行迁移前备份"
   ./scripts/backup.sh
 fi
-
-# --- 5. 数据库就绪 + 角色初始化（角色必须先于迁移存在）---
-FAIL_STAGE="roles-bootstrap"
-set_state MIGRATING "roles-bootstrap" "初始化数据库角色"
-log "启动数据库并初始化角色"
-compose up -d postgres
-wait_service_healthy postgres 120
-./scripts/db-bootstrap-roles.sh
 
 # --- 6. 迁移（与应用启动分离）---
 FAIL_STAGE="migrating"
@@ -163,13 +164,13 @@ run_migrator "migrate deploy"
 # 迁移后补逐表授权（roles.sql 幂等，建表后再次执行才生效）
 ./scripts/db-bootstrap-roles.sh
 
-# --- 6. 启动应用 ---
+# --- 7. 启动应用 ---
 FAIL_STAGE="starting"
 set_state STARTING "starting" "启动应用容器：$APP_IMAGE"
 log "启动应用容器"
 compose up -d --remove-orphans
 
-# --- 7. 验证 ---
+# --- 8. 验证 ---
 FAIL_STAGE="verifying"
 set_state VERIFYING "verifying" "等待 healthz 与 readyz"
 wait_http_200 "$HEALTH_URL" 90 "healthz"
@@ -180,7 +181,7 @@ log "readyz 通过（数据库真实查询 + 业务表就绪）"
 RUNNING_ID="$(verify_running_image "$IMAGE_REF")"
 log "运行镜像 ID 校验通过: $RUNNING_ID"
 
-# --- 8. 持久化状态 ---
+# --- 9. 持久化状态 ---
 persist_images "$APP_IMAGE" "$APP_IMAGE_DIGEST" "$MIGRATE_IMAGE" "$MIGRATE_IMAGE_DIGEST"
 write_release "$APP_IMAGE" "$APP_IMAGE_DIGEST" "$DEPLOY_COMMIT" "$CI_URL" "$MIGRATE_IMAGE" "$MIGRATE_IMAGE_DIGEST"
 set_state SUCCESS "completed" "部署成功"
