@@ -79,8 +79,13 @@ services:
       options: { max-size: "10m", max-file: "3" }
     mem_limit: 256m
     pids_limit: 128
-    security_opt: ["no-new-privileges:true"]
+    # 官方 caddy 镜像的二进制带 file capability（cap_net_bind_service）。
+    # 在 cap_drop: ALL 或 no-new-privileges 下 execve 会直接 EPERM
+    # （"exec /usr/bin/caddy: operation not permitted"），容器无法启动，
+    # 已在 CI 部署演练中实测。caddy 只发布回环 8000（非特权端口），
+    # 因此这里保留最小可运行能力集：丢弃全部可丢弃能力，仅补 NET_BIND_SERVICE。
     cap_drop: ["ALL"]
+    cap_add: ["NET_BIND_SERVICE"]
 
   # 一次性迁移任务：与应用启动完全分离，只在 deploy.sh / rollback.sh 中以
   # `--profile tools run --rm migrator` 方式调用，平时不参与 up。
@@ -90,7 +95,8 @@ services:
     restart: "no"
     environment:
       NODE_ENV: production
-      DATABASE_URL: ${MIGRATION_DATABASE_URL:-${DATABASE_URL:?set in .env}}
+      # R11：生产迁移必须使用独立迁移账户连接串，禁止回退到应用账户
+      DATABASE_URL: ${MIGRATION_DATABASE_URL:?生产必须显式配置 MIGRATION_DATABASE_URL（迁移账户连接串）}
     depends_on:
       postgres:
         condition: service_healthy

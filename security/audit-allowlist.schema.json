@@ -1,19 +1,26 @@
 {
-  "说明": "生产依赖高危漏洞豁免登记表（R06）。每条必须同时具备 reason（>=10 字）与 expires（YYYY-MM-DD，过期即失效）。禁止把全部漏洞一次性豁免。",
+  "说明": "生产依赖高危漏洞豁免登记表（R06/R13/R20）。每条必须精确到模块 + 具体 advisory ID 或 URL，reason >= 10 字，expires 为 YYYY-MM-DD（过期即失效）。禁止通配符、禁止整包豁免（会顺带放过该包未来所有新漏洞）；能升级修复的问题必须升级，不得豁免。",
   "type": "object",
   "required": ["entries"],
   "properties": {
+    "$schema": { "type": "string" },
     "entries": {
       "type": "array",
+      "maxItems": 10,
       "items": {
         "type": "object",
-        "required": ["module", "reason", "expires"],
+        "required": ["module", "advisory", "reason", "expires"],
+        "additionalProperties": false,
         "properties": {
-          "module": { "type": "string" },
-          "advisory": { "type": "string" },
-          "reason": { "type": "string", "minLength": 10 },
+          "module": { "type": "string", "minLength": 1, "pattern": "^[^*/]+$" },
+          "advisory": {
+            "type": "string",
+            "minLength": 1,
+            "description": "advisory ID 或 advisory URL，必须与扫描报告一致"
+          },
+          "reason": { "type": "string", "minLength": 10, "maxLength": 300 },
           "expires": { "type": "string", "pattern": "^\\d{4}-\\d{2}-\\d{2}$" },
-          "owner": { "type": "string" }
+          "owner": { "type": "string", "minLength": 1, "maxLength": 60 }
         }
       }
     }

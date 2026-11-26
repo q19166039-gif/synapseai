@@ -45,6 +45,7 @@ jobs:
           node-version: ${{ env.NODE_VERSION }}
           cache: pnpm
       - run: pnpm install --frozen-lockfile
+      - run: pnpm db:generate
       - run: pnpm lint
       - run: pnpm typecheck
       - run: pnpm test
@@ -64,6 +65,7 @@ jobs:
           node-version: ${{ env.NODE_VERSION }}
           cache: pnpm
       - run: pnpm install --frozen-lockfile
+      - run: pnpm db:generate
       - run: pnpm exec playwright install --with-deps chromium
       - run: pnpm build
       - run: pnpm test:e2e
@@ -108,19 +110,23 @@ jobs:
       - run: pnpm install --frozen-lockfile
       - name: 生产依赖漏洞报告
         run: |
+          set -uo pipefail
           mkdir -p audit-reports
-          set +e
-          pnpm audit --prod --json > audit-reports/audit-prod.json
-          echo "pnpm audit --prod exit=$?"
-          exit 0
+          pnpm audit --prod --json > audit-reports/audit-prod.json 2> audit-reports/audit-prod.err
+          echo "PROD_EXIT=$?" > audit-reports/status.env
       - name: 全部依赖漏洞报告
         run: |
-          set +e
-          pnpm audit --json > audit-reports/audit-all.json
-          echo "pnpm audit exit=$?"
-          exit 0
-      - name: 门禁判定（生产依赖 critical/high 未处置即失败）
-        run: node scripts/audit-gate.mjs audit-reports/audit-prod.json audit-reports/audit-all.json security/audit-allowlist.json
+          set -uo pipefail
+          pnpm audit --json > audit-reports/audit-all.json 2> audit-reports/audit-all.err
+          echo "ALL_EXIT=$?" >> audit-reports/status.env
+          cat audit-reports/status.env
+      - name: 门禁判定（fail-closed：报告缺失/非法/工具故障/未处置 high 均失败）
+        run: |
+          node scripts/audit-gate.mjs \
+            --prod audit-reports/audit-prod.json \
+            --all audit-reports/audit-all.json \
+            --status audit-reports/status.env \
+            --allow security/audit-allowlist.json
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         if: always()
         with:
@@ -159,34 +165,504 @@ jobs:
         run: |
           export POSTGRES_PASSWORD=dummy-for-config
           export DATABASE_URL=postgresql://dummy:dummy@postgres:5432/dummy
+          export MIGRATION_DATABASE_URL=postgresql://dummy_migrator:dummy@postgres:5432/dummy
           export APP_IMAGE=ghcr.io/q19166039-gif/synapseai@sha256:0000000000000000000000000000000000000000000000000000000000000000
           export MIGRATE_IMAGE=ghcr.io/q19166039-gif/synapseai@sha256:1111111111111111111111111111111111111111111111111111111111111111
           docker compose -f compose.prod.yaml config >/dev/null
           docker compose -f compose.yaml config >/dev/null
-      - name: 部署/回滚脚本语法检查
+      - name: 禁止 MIGRATION_DATABASE_URL 回退到应用账户
         run: |
+          set -euo pipefail
+          if grep -nE 'MIGRATION_DATABASE_URL:-' compose.prod.yaml; then
+            echo "compose.prod.yaml 不允许为生产迁移连接串提供回退值（R11）"; exit 1
+          fi
+          # 未显式配置时必须直接报错，而不是静默用应用账户迁移
+          if docker compose -f compose.prod.yaml config >/dev/null 2>&1; then
+            echo "缺少 MIGRATION_DATABASE_URL 时 compose 仍然渲染成功，门禁失效"; exit 1
+          fi
+      - name: 部署/回滚脚本静态检查（ShellCheck 强制门禁，不允许 || true）
+        run: |
+          set -euo pipefail
           sudo apt-get update && sudo apt-get install -y shellcheck
-          shellcheck -S warning scripts/lib.sh scripts/deploy.sh scripts/rollback.sh scripts/backup.sh scripts/restore.sh || true
-          bash -n scripts/deploy.sh
-          bash -n scripts/rollback.sh
-          bash -n scripts/lib.sh
+          shellcheck -S warning -x \
+            scripts/lib.sh scripts/deploy.sh scripts/rollback.sh scripts/recover.sh scripts/backup.sh scripts/restore.sh \
+            scripts/db-bootstrap-roles.sh scripts/db-restore-drill.sh
+          for f in scripts/*.sh; do bash -n "$f"; done
+          command -v actionlint >/dev/null || true
 
-  image-build:
-    name: Image Build (PR, 不推送)
-    if: github.event_name == 'pull_request'
+  integration:
+    name: PostgreSQL 集成测试
     runs-on: ubuntu-24.04
+    services:
+      postgres:
+        image: postgres:17-alpine@sha256:f9cf3e1f0066f0eb0c48707d864f0ac5941e9ff454a072077d97a4d278d07d73
+        env:
+          POSTGRES_USER: synapseai
+          POSTGRES_PASSWORD: integration-test-password
+          POSTGRES_DB: synapseai_test
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U synapseai -d synapseai_test"
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 10
+    env:
+      DATABASE_URL: postgresql://synapseai:integration-test-password@127.0.0.1:5432/synapseai_test?schema=public
+      INTEGRATION_TEST_DB: "1"
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+      - uses: pnpm/action-setup@a7487c7e89a18df4991f7f222e4898a00d66ddda # v4.1.0
+        with:
+          version: ${{ env.PNPM_VERSION }}
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+          cache: pnpm
+      - run: pnpm install --frozen-lockfile
+      - run: pnpm db:generate
+      - name: 应用迁移（migrate deploy）
+        run: pnpm db:deploy
+      - name: 迁移状态
+        run: pnpm db:status
+      - name: 幂等种子（连续两次）
+        run: |
+          pnpm db:seed
+          pnpm db:seed
+      - name: 集成测试（真实 PostgreSQL）
+        run: pnpm test:integration
+
+  db-roles:
+    name: 数据库角色与权限分离（新建库 + 迁移账户验证）
+    runs-on: ubuntu-24.04
+    services:
+      postgres:
+        image: postgres:17-alpine@sha256:f9cf3e1f0066f0eb0c48707d864f0ac5941e9ff454a072077d97a4d278d07d73
+        env:
+          POSTGRES_USER: synapseai
+          POSTGRES_PASSWORD: root-test-password
+          POSTGRES_DB: synapseai_roles
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U synapseai -d synapseai_roles"
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 10
+    env:
+      ADMIN_DATABASE_URL: postgresql://synapseai:root-test-password@127.0.0.1:5432/synapseai_roles
+      APP_DATABASE_URL: postgresql://synapseai_app:app-role-test-password@127.0.0.1:5432/synapseai_roles?schema=public
+      MIGRATION_DATABASE_URL: postgresql://synapseai_migrator:migrator-role-test-password@127.0.0.1:5432/synapseai_roles?schema=public
+      # psql 不接受 ?schema= 查询参数，单独提供纯 URI
+      APP_PSQL_URL: postgresql://synapseai_app:app-role-test-password@127.0.0.1:5432/synapseai_roles
+      MIGRATOR_PSQL_URL: postgresql://synapseai_migrator:migrator-role-test-password@127.0.0.1:5432/synapseai_roles
+      APP_DB_PASSWORD: app-role-test-password
+      MIGRATOR_DB_PASSWORD: migrator-role-test-password
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+      - uses: pnpm/action-setup@a7487c7e89a18df4991f7f222e4898a00d66ddda # v4.1.0
+        with:
+          version: ${{ env.PNPM_VERSION }}
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+          cache: pnpm
+      - name: 安装 psql 客户端
+        run: sudo apt-get update && sudo apt-get install -y postgresql-client
+      - run: pnpm install --frozen-lockfile
+      - run: pnpm db:generate
+      - name: 1. 超级用户初始化角色与 schema 权限（库中尚无业务表）
+        run: |
+          set -euo pipefail
+          # 口令经 psql 变量传入，不出现在命令行参数里
+          psql "$ADMIN_DATABASE_URL" -v ON_ERROR_STOP=1 \
+            -v app_password="$APP_DB_PASSWORD" \
+            -v migrator_password="$MIGRATOR_DB_PASSWORD" \
+            -f scripts/postgres/roles.sql
+      - name: 2. 迁移账户执行 migrate deploy（应用账户不参与建表）
+        run: |
+          set -euo pipefail
+          DATABASE_URL="$MIGRATION_DATABASE_URL" pnpm db:deploy
+      - name: 3. 迁移完成后补逐表授权（roles.sql 幂等复跑）
+        run: |
+          set -euo pipefail
+          psql "$ADMIN_DATABASE_URL" -v ON_ERROR_STOP=1 \
+            -v app_password="$APP_DB_PASSWORD" \
+            -v migrator_password="$MIGRATOR_DB_PASSWORD" \
+            -f scripts/postgres/roles.sql
+      - name: 4. 验证对象所有权（业务表与迁移表均属 migrator）
+        run: |
+          set -euo pipefail
+          psql "$ADMIN_DATABASE_URL" -v ON_ERROR_STOP=1 -c "
+            SELECT tablename, tableowner FROM pg_tables WHERE schemaname='public' ORDER BY tablename;"
+          BAD=$(psql "$ADMIN_DATABASE_URL" -At -c "
+            SELECT count(*) FROM pg_tables
+            WHERE schemaname='public' AND tableowner <> 'synapseai_migrator';")
+          if [ "$BAD" -ne 0 ]; then echo "存在非 migrator 所有的表：$BAD"; exit 1; fi
+          echo "OK：public 下所有表（含 _prisma_migrations）均属 synapseai_migrator"
+      - name: 5. 应用账户真实 Prisma CRUD + 越权拒绝
+        run: |
+          set -euo pipefail
+          DATABASE_URL="$APP_DATABASE_URL" pnpm exec tsx prisma/roles-check.ts
+      - name: 6. 迁移账户对已有表执行 ALTER（证明对象所有权可用）
+        run: |
+          set -euo pipefail
+          psql "$MIGRATOR_PSQL_URL" -v ON_ERROR_STOP=1 -c "
+            ALTER TABLE posts ADD COLUMN ci_role_probe text;
+            ALTER TABLE posts DROP COLUMN ci_role_probe;"
+      - name: 7. 迁移幂等（重复 deploy 必须无待应用迁移）
+        run: |
+          set -euo pipefail
+          DATABASE_URL="$MIGRATION_DATABASE_URL" pnpm db:deploy | tee /tmp/redeploy.log
+          DATABASE_URL="$MIGRATION_DATABASE_URL" pnpm db:status
+          grep -qi "no pending" /tmp/redeploy.log || { echo "重复迁移未报告 no pending"; exit 1; }
+      - name: 8. 应用账户权限矩阵快照（逐表授权证据）
+        run: |
+          set -euo pipefail
+          psql "$ADMIN_DATABASE_URL" -v ON_ERROR_STOP=1 -c "
+            SELECT table_name, string_agg(privilege_type, ',' ORDER BY privilege_type) AS privileges
+            FROM information_schema.role_table_grants
+            WHERE grantee='synapseai_app' AND table_schema='public'
+            GROUP BY table_name ORDER BY table_name;"
+      - name: 9. 应用账户不得篡改迁移记录
+        run: |
+          set -euo pipefail
+          set +e
+          psql "$APP_PSQL_URL" -v ON_ERROR_STOP=1 -c "DELETE FROM _prisma_migrations WHERE 1=0" 2>&1 | tee /tmp/mig-tamper.log
+          status=${PIPESTATUS[0]}
+          set -e
+          if [ "$status" -eq 0 ]; then echo "安全失败：应用账户可访问 _prisma_migrations"; exit 1; fi
+          grep -qi "permission denied" /tmp/mig-tamper.log || { echo "未出现预期的 permission denied"; exit 1; }
+          echo "OK：应用账户无 _prisma_migrations 权限"
+      - name: 10. 应用账户无 DDL 权限
+        run: |
+          set -euo pipefail
+          set +e
+          psql "$APP_PSQL_URL" -v ON_ERROR_STOP=1 -c "CREATE TABLE should_not_exist(id int);" 2>&1 | tee /tmp/ddl.log
+          status=${PIPESTATUS[0]}
+          set -e
+          if [ "$status" -eq 0 ]; then echo "安全失败：应用账户竟然可以建表"; exit 1; fi
+          grep -qi "permission denied" /tmp/ddl.log || { echo "未出现预期的 permission denied"; exit 1; }
+          echo "OK：应用账户无 DDL 权限"
+
+  deploy-drill:
+    name: 部署/回滚脚本隔离环境演练
+    runs-on: ubuntu-24.04
+    env:
+      DEPLOY_TEST_MODE: "1"
+      DEPLOY_ENV: production
+      STATE_DIR: state
+      DEPLOY_LOCK: ${{ github.workspace }}/state/deploy.lock
+      IMG: ghcr.io/${{ github.repository }}
+      SHA: ${{ github.sha }}
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+      - name: 准备演练环境变量（临时 PostgreSQL + 本地镜像，不连大阪生产库）
+        run: |
+          set -euo pipefail
+          mkdir -p state
+          {
+            echo "POSTGRES_USER=synapseai"
+            echo "POSTGRES_PASSWORD=drill-postgres-password"
+            echo "POSTGRES_DB=synapseai"
+            echo "DATABASE_URL=postgresql://synapseai_app:app-drill-password@postgres:5432/synapseai?schema=public"
+            echo "MIGRATION_DATABASE_URL=postgresql://synapseai_migrator:migrator-drill-password@postgres:5432/synapseai?schema=public"
+            echo "APP_DB_PASSWORD=app-drill-password"
+            echo "MIGRATOR_DB_PASSWORD=migrator-drill-password"
+          } > .env
+          chmod 600 .env
+          cut -d= -f1 .env
+      - name: 构建演练镜像（带 OCI 来源/版本标签）
+        run: |
+          set -euo pipefail
+          for target in runner migrator; do
+            tag="${IMG}:${SHA}"
+            [ "$target" = "migrator" ] && tag="${IMG}:${SHA}-migrate"
+            docker build --target "$target" -t "$tag" \
+              --label "org.opencontainers.image.revision=${SHA}" \
+              --label "org.opencontainers.image.source=${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}" .
+          done
+      - name: 场景 1｜首次部署（角色初始化 → 迁移 → 启动 → 健康检查 → 状态记录）
+        run: |
+          set -euo pipefail
+          ./scripts/deploy.sh "${IMG}:${SHA}" --migrate-image "${IMG}:${SHA}-migrate" --test-mode
+          echo "--- state/deploy-state.json"; cat state/deploy-state.json
+          echo "--- state/images.env"; cat state/images.env
+          echo "--- state/release.json"; cat state/release.json
+          python3 - <<'PY'
+          import json
+          st = json.load(open("state/deploy-state.json"))
+          rel = json.load(open("state/release.json"))
+          assert st["status"] == "SUCCESS", st
+          assert st["stage"] == "completed", st
+          cur = rel["current"]
+          assert cur["image"] and cur["digest"], cur
+          assert cur["migrateImage"] and cur["migrateDigest"], cur
+          print("OK：状态 SUCCESS，current/previous 均记录应用与迁移镜像 digest")
+          PY
+          test "$(stat -c '%a' state/images.env)" = "600"
+          test "$(stat -c '%a' state/deploy-state.json)" = "600"
+          echo "OK：状态文件权限 600"
+      - name: 场景 2｜重复部署（幂等，且记录 previous）
+        run: |
+          set -euo pipefail
+          ./scripts/deploy.sh "${IMG}:${SHA}" --migrate-image "${IMG}:${SHA}-migrate" --test-mode
+          python3 - <<'PY'
+          import json
+          rel = json.load(open("state/release.json"))
+          assert rel["previous"]["image"] == rel["current"]["image"], rel
+          st = json.load(open("state/deploy-state.json"))
+          assert st["status"] == "SUCCESS", st
+          print("OK：重复部署成功，previous 已持久化")
+          PY
+          grep -c "SUCCESS" state/deploy-history.log
+      - name: 场景 2b｜dry-run 不得改动正式部署状态、images.env 与 release.json
+        run: |
+          set -euo pipefail
+          sha256sum state/release.json state/images.env state/deploy-state.json > /tmp/state-before.txt
+          ./scripts/deploy.sh "${IMG}:${SHA}" --migrate-image "${IMG}:${SHA}-migrate" --dry-run --test-mode
+          ./scripts/recover.sh --dry-run --test-mode
+          sha256sum state/release.json state/images.env state/deploy-state.json > /tmp/state-after.txt
+          diff -u /tmp/state-before.txt /tmp/state-after.txt && echo "OK：dry-run 未改动 release/images.env/deploy-state"
+      - name: 场景 3｜错误镜像引用必须拒绝
+        run: |
+          set -euo pipefail
+          sha256sum state/release.json state/images.env state/deploy-state.json > /tmp/state-before-reject.txt
+          python3 - <<'PY'
+          import json
+          cur = json.load(open("state/release.json"))["current"]
+          json.dump({"commit": cur["commit"], "appDigest": cur["digest"]}, open("/tmp/manifest-no-migrate.json", "w"))
+          PY
+          run_fail() { desc="$1"; shift; if "$@" >/tmp/reject.log 2>&1; then echo "安全失败：$desc 竟然通过"; cat /tmp/reject.log; exit 1; fi; echo "OK：$desc 被拒绝"; tail -n 3 /tmp/reject.log; }
+          run_fail "应用镜像使用 -migrate 标签" ./scripts/deploy.sh "${IMG}:${SHA}-migrate" --migrate-image "${IMG}:${SHA}-migrate" --test-mode
+          run_fail "迁移镜像缺少 -migrate 标签" ./scripts/deploy.sh "${IMG}:${SHA}" --migrate-image "${IMG}:${SHA}" --test-mode
+          run_fail "标签不是 40 位 commit" ./scripts/deploy.sh "${IMG}:latest" --migrate-image "${IMG}:${SHA}-migrate" --test-mode
+          run_fail "镜像未加载（引用不存在）" ./scripts/deploy.sh "${IMG}:$(printf 'a%.0s' {1..40})" --migrate-image "${IMG}:${SHA}-migrate" --test-mode
+          run_fail "清单缺少 migrateDigest" ./scripts/deploy.sh "${IMG}:${SHA}" --migrate-image "${IMG}:${SHA}-migrate" --manifest /tmp/manifest-no-migrate.json --test-mode
+          python3 - <<'PY'
+          import json
+          st = json.load(open("state/deploy-state.json"))
+          assert st["status"] == "SUCCESS", st
+          assert st["stage"] == "completed", st
+          print("OK：被拒绝的部署未污染正式状态（仍为上一次 SUCCESS，阶段=" + st["stage"] + "）")
+          PY
+          sha256sum state/release.json state/images.env state/deploy-state.json > /tmp/state-after-reject.txt
+          diff -u /tmp/state-before-reject.txt /tmp/state-after-reject.txt && echo "OK：被拒绝的部署未改动 release/images.env/deploy-state"
+      - name: 场景 4｜回滚 dry-run（同一 schema 版本，校验通过后不改变运行状态）
+        run: |
+          set -euo pipefail
+          ./scripts/rollback.sh --dry-run --test-mode
+          docker compose -f compose.prod.yaml --env-file .env --env-file state/images.env ps -q app | xargs -r docker inspect --format '{{.Image}}'
+      - name: 场景 5｜迁移失败必须拒绝上线（迁移镜像含非法 SQL）
+        run: |
+          set -euo pipefail
+          rm -rf /tmp/drill-bad
+          mkdir -p /tmp/drill-bad
+          tar -c --exclude=.git --exclude=state --exclude=.env . | tar -x -C /tmp/drill-bad
+          mkdir -p /tmp/drill-bad/prisma/migrations/20990101000000_drill_fail
+          echo "SELECT definitely_invalid_sql_syntax;" > /tmp/drill-bad/prisma/migrations/20990101000000_drill_fail/migration.sql
+          docker build --target migrator -t drill-bad-migrate \
+            --label "org.opencontainers.image.revision=${SHA}" \
+            --label "org.opencontainers.image.source=${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}" /tmp/drill-bad
+          docker tag drill-bad-migrate "${IMG}:${SHA}-migrate"
+          sha256sum state/release.json state/images.env > /tmp/release-before-fail.txt
+          RUNNING_BEFORE=$(docker compose -f compose.prod.yaml --env-file .env --env-file state/images.env ps -q app | xargs -r docker inspect --format '{{.Image}}')
+          if ./scripts/deploy.sh "${IMG}:${SHA}" --migrate-image "${IMG}:${SHA}-migrate" --test-mode > /tmp/migrate-fail.log 2>&1; then
+            echo "安全失败：迁移失败仍然被认为部署成功"; cat /tmp/migrate-fail.log; exit 1
+          fi
+          tail -n 20 /tmp/migrate-fail.log
+          python3 - "$RUNNING_BEFORE" <<'PY'
+          import json, sys
+          before = sys.argv[1]
+          st = json.load(open("state/deploy-state.json"))
+          assert st["status"] == "FAILED", st
+          assert st["stage"] in {"migrating", "roles-bootstrap"}, st
+          assert st["migration"]["status"] in {"applied", "pending", "error", "unknown"}, st
+          assert st["target"]["app"]["ref"], st
+          assert st["running"]["appIsTarget"] is False, st
+          print("OK：迁移失败记录为 FAILED，阶段=" + st["stage"] + "，迁移状态=" + st["migration"]["status"])
+          print("失败时运行中的应用镜像仍为：" + before)
+          PY
+          AFTER=$(docker compose -f compose.prod.yaml --env-file .env --env-file state/images.env ps -q app | xargs -r docker inspect --format '{{.Image}}')
+          if [ "$AFTER" != "$RUNNING_BEFORE" ]; then
+            echo "安全失败：迁移失败后运行镜像被更换（旧应用被破坏）"; exit 1
+          fi
+          sha256sum state/release.json state/images.env > /tmp/release-after-fail.txt
+          diff -u /tmp/release-before-fail.txt /tmp/release-after-fail.txt && echo "OK：失败后 release.json / images.env 仍记录上一验收版本"
+          echo "OK：迁移失败未替换运行中的应用容器，未盲目回退数据库"
+      - name: 失败时打印容器状态与日志（定位用，已脱敏）
+        if: failure()
+        run: |
+          set +e
+          ARGS=(-f compose.prod.yaml --env-file .env)
+          [ -f state/images.env ] && ARGS+=(--env-file state/images.env)
+          docker compose "${ARGS[@]}" ps -a
+          docker compose "${ARGS[@]}" logs --tail=200 app caddy postgres
+      - name: 收集演练证据
+        if: always()
+        run: |
+          mkdir -p drill-evidence
+          cp -r state drill-evidence/ 2>/dev/null || true
+          docker compose -f compose.prod.yaml --env-file .env --env-file state/images.env ps > drill-evidence/compose-ps.txt 2>&1 || true
+          docker compose -f compose.prod.yaml --env-file .env --env-file state/images.env logs --tail=100 > drill-evidence/compose-logs.txt 2>&1 || true
+          sed -i -E 's#postgres(ql)?://[^ ]*#<redacted>#g' drill-evidence/*.txt 2>/dev/null || true
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        if: always()
+        with:
+          name: deploy-drill-evidence
+          path: drill-evidence/
+          retention-days: 30
+      - name: 清理演练环境
+        if: always()
+        run: docker compose -f compose.prod.yaml --env-file .env --env-file state/images.env down -v --remove-orphans || true
+
+  restore-drill:
+    name: 备份恢复演练（独立测试库）
+    runs-on: ubuntu-24.04
+    services:
+      postgres:
+        image: postgres:17-alpine@sha256:f9cf3e1f0066f0eb0c48707d864f0ac5941e9ff454a072077d97a4d278d07d73
+        env:
+          POSTGRES_USER: synapseai
+          POSTGRES_PASSWORD: drill-test-password
+          POSTGRES_DB: synapseai_drill_src
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U synapseai -d synapseai_drill_src"
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 10
+    env:
+      DATABASE_URL: postgresql://synapseai:drill-test-password@127.0.0.1:5432/synapseai_drill_src?schema=public
+      PGHOST: 127.0.0.1
+      PGUSER: synapseai
+      PGPASSWORD: drill-test-password
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+      - uses: pnpm/action-setup@a7487c7e89a18df4991f7f222e4898a00d66ddda # v4.1.0
+        with:
+          version: ${{ env.PNPM_VERSION }}
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+          cache: pnpm
+      - run: pnpm install --frozen-lockfile
+      - run: pnpm db:generate
+      - name: 演练前建表（迁移）
+        run: pnpm db:deploy
+      - name: 执行备份恢复演练（源库只读、目标为独立库）
+        run: bash scripts/db-restore-drill.sh --source synapseai_drill_src --target synapseai_drill_tgt --mode container
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        if: always()
+        with:
+          name: restore-drill-dumps
+          path: backups/drill/
+          retention-days: 14
+
+  arm64-runtime:
+    name: ARM64 真实容器验证
+    runs-on: ubuntu-24.04
+    services:
+      postgres:
+        image: postgres:17-alpine@sha256:f9cf3e1f0066f0eb0c48707d864f0ac5941e9ff454a072077d97a4d278d07d73
+        env:
+          POSTGRES_USER: synapseai
+          POSTGRES_PASSWORD: arm64-test-password
+          POSTGRES_DB: synapseai_test
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U synapseai -d synapseai_test"
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 10
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
       - uses: docker/setup-qemu-action@29109295f81e9208d7d86ff1c6c12d2833863392 # v3.6.0
       - uses: docker/setup-buildx-action@e468171a9de216ec08956ac3ada2f0791b6bd435 # v3.11.1
-      - name: Build linux/arm64 image (no push)
+      - name: 构建 linux/arm64 应用镜像（不推送）
         uses: docker/build-push-action@263435318d21b8e681c14492fe198d362a7d2c83 # v6.18.0
         with:
           context: .
+          target: runner
           platforms: linux/arm64
-          push: false
+          load: true
+          tags: synapseai:arm64
           cache-from: type=gha,scope=app
           cache-to: type=gha,mode=max,scope=app
+      - name: 构建 linux/arm64 迁移镜像（不推送）
+        uses: docker/build-push-action@263435318d21b8e681c14492fe198d362a7d2c83 # v6.18.0
+        with:
+          context: .
+          target: migrator
+          platforms: linux/arm64
+          load: true
+          tags: synapseai:arm64-migrate
+          cache-from: type=gha,scope=migrator
+          cache-to: type=gha,mode=max,scope=migrator
+      - name: 构建 linux/arm64 Prisma 业务验证镜像（构建期打包纯 JS）
+        uses: docker/build-push-action@263435318d21b8e681c14492fe198d362a7d2c83 # v6.18.0
+        with:
+          context: .
+          target: arm64test
+          platforms: linux/arm64
+          load: true
+          tags: synapseai:arm64-prisma
+          cache-from: type=gha,scope=arm64-prisma
+          cache-to: type=gha,mode=max,scope=arm64-prisma
+      - name: 校验实际架构（不能只用 inspect 代替运行测试）
+        run: |
+          docker image inspect synapseai:arm64 --format '{{.Architecture}}'
+          docker image inspect synapseai:arm64-migrate --format '{{.Architecture}}'
+          docker image inspect synapseai:arm64-prisma --format '{{.Architecture}}'
+      - name: ARM64 容器内执行迁移
+        run: |
+          docker run --rm --network host \
+            -e DATABASE_URL="postgresql://synapseai:arm64-test-password@127.0.0.1:5432/synapseai_test?schema=public" \
+            synapseai:arm64-migrate node node_modules/prisma/build/index.js migrate deploy
+      - name: ARM64 容器内执行 Prisma Client + 业务访问层验证（R15 核心，必须在迁移之后）
+        run: |
+          set -euo pipefail
+          docker run --rm --network host \
+            -e DATABASE_URL="postgresql://synapseai:arm64-test-password@127.0.0.1:5432/synapseai_test?schema=public" \
+            -e NODE_ENV=production \
+            synapseai:arm64-prisma | tee /tmp/arm64-prisma.log
+          grep -q "通过" /tmp/arm64-prisma.log || { echo "ARM64 Prisma 业务验证未输出统计"; exit 1; }
+          grep -q "失败 0 项" /tmp/arm64-prisma.log || { echo "ARM64 Prisma 业务验证存在失败项"; exit 1; }
+          grep -q "linux/arm64" /tmp/arm64-prisma.log || { echo "ARM64 Prisma 业务验证未在 linux/arm64 上运行"; exit 1; }
+      - name: ARM64 容器内数据库运行检查（连接/业务表/事务/约束）
+        run: |
+          set -euo pipefail
+          # 不用 tsx：esbuild 是平台相关二进制，在 BUILDPLATFORM(amd64) 安装后
+          # ARM64 容器内只有 @esbuild/linux-x64，会直接报平台不匹配。
+          docker run --rm --network host \
+            -e DATABASE_URL="postgresql://synapseai:arm64-test-password@127.0.0.1:5432/synapseai_test?schema=public" \
+            -e NODE_ENV=production \
+            synapseai:arm64-migrate node prisma/arm64-check.mjs | tee /tmp/arm64-smoke.log
+      - name: ARM64 应用容器 readyz 真实查询
+        run: |
+          set -euo pipefail
+          docker run -d --name arm64-app --network host \
+            -e DATABASE_URL="postgresql://synapseai:arm64-test-password@127.0.0.1:5432/synapseai_test?schema=public" \
+            -e NODE_ENV=production \
+            synapseai:arm64
+          for i in $(seq 1 30); do
+            if curl -fsS http://127.0.0.1:3000/api/readyz > /tmp/readyz.json 2>/dev/null; then break; fi
+            sleep 2
+          done
+          cat /tmp/readyz.json
+          grep -q '"status":"ready"' /tmp/readyz.json
+          docker logs arm64-app | tail -n 20
+          docker rm -f arm64-app
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        if: always()
+        with:
+          name: arm64-runtime-evidence
+          path: |
+            /tmp/arm64-smoke.log
+            /tmp/arm64-prisma.log
+          retention-days: 30
 
   publish:
     name: Publish ARM64 Image
@@ -195,7 +671,7 @@ jobs:
     if: |
       (github.event_name == 'push' && github.ref == 'refs/heads/main') ||
       (github.event_name == 'workflow_dispatch' && inputs.publish && github.ref == 'refs/heads/main')
-    needs: [quality, e2e, secret-scan, audit, caddy-validate, compose-validate]
+    needs: [quality, e2e, secret-scan, audit, caddy-validate, compose-validate, integration, db-roles, deploy-drill, restore-drill, arm64-runtime]
     runs-on: ubuntu-24.04
     permissions:
       contents: read
@@ -226,6 +702,21 @@ jobs:
             org.opencontainers.image.version=${{ github.sha }}
           cache-from: type=gha,scope=app
           cache-to: type=gha,mode=max,scope=app
+      - name: Build and push linux/arm64 迁移镜像
+        id: build-migrate
+        uses: docker/build-push-action@263435318d21b8e681c14492fe198d362a7d2c83 # v6.18.0
+        with:
+          context: .
+          target: migrator
+          platforms: linux/arm64
+          push: true
+          tags: ghcr.io/${{ github.repository }}:${{ github.sha }}-migrate
+          labels: |
+            org.opencontainers.image.source=https://github.com/${{ github.repository }}
+            org.opencontainers.image.revision=${{ github.sha }}
+            org.opencontainers.image.version=${{ github.sha }}
+          cache-from: type=gha,scope=migrator
+          cache-to: type=gha,mode=max,scope=migrator
       - name: 发布记录（commit / digest / 本次 CI 运行地址）
         run: |
           set -euo pipefail
@@ -234,6 +725,8 @@ jobs:
             "commit": "${GITHUB_SHA}",
             "appImage": "ghcr.io/${GITHUB_REPOSITORY}:${GITHUB_SHA}",
             "appDigest": "${{ steps.build-app.outputs.digest }}",
+            "migrateImage": "ghcr.io/${GITHUB_REPOSITORY}:${GITHUB_SHA}-migrate",
+            "migrateDigest": "${{ steps.build-migrate.outputs.digest }}",
             "ciRunUrl": "${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}"
           }
           EOF
@@ -246,6 +739,8 @@ jobs:
             echo "| commit | \`${GITHUB_SHA}\` |"
             echo "| app 镜像 | \`ghcr.io/${GITHUB_REPOSITORY}:${GITHUB_SHA}\` |"
             echo "| app digest | \`${{ steps.build-app.outputs.digest }}\` |"
+            echo "| migrate 镜像 | \`ghcr.io/${GITHUB_REPOSITORY}:${GITHUB_SHA}-migrate\` |"
+            echo "| migrate digest | \`${{ steps.build-migrate.outputs.digest }}\` |"
             echo "| CI 运行 | ${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID} |"
           } >> "$GITHUB_STEP_SUMMARY"
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2

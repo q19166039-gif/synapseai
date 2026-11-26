@@ -19,3 +19,4 @@ state/
 # 备份产物
 backups/
 audit-reports/
+dist-arm64/

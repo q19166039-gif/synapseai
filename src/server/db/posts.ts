@@ -1,0 +1,240 @@
+import { Prisma } from "@/generated/prisma/client";
+import { getPrisma } from "./client";
+import { PostStatus } from "@/generated/prisma/enums";
+import type { CreatePostInput, ListPostsQuery } from "@/lib/validation";
+
+/**
+ * 文章数据访问（P1-03 + R16/R17 整改）
+ *
+ * 约束：
+ * - 公开查询与后台查询彻底分离：不存在一个 includeDrafts 布尔开关被请求参数直接控制
+ * - 公开查询的字段白名单不包含作者 email、作者角色、内部状态之外的任何身份字段
+ * - 所有查询参数来自 zod 校验后的强类型输入，Prisma 以参数化方式生成 SQL
+ * - 排序带唯一字段兜底（id），保证分页边界稳定
+ * - count 与 findMany 在同一事务、同一隔离级别（RepeatableRead）内读取
+ * - 多表写操作在同一事务内完成
+ */
+
+/** 公开列表字段（无作者身份字段） */
+const PUBLIC_LIST_SELECT = {
+  id: true,
+  slug: true,
+  title: true,
+  summary: true,
+  status: true,
+  isPinned: true,
+  publishedAt: true,
+  createdAt: true,
+  updatedAt: true,
+  coverImage: true,
+  category: { select: { slug: true, name: true } },
+} as const;
+
+/** 公开详情字段：作者只暴露展示名 */
+const PUBLIC_DETAIL_SELECT = {
+  ...PUBLIC_LIST_SELECT,
+  content: true,
+  author: { select: { name: true } },
+  tags: { select: { tag: { select: { slug: true, name: true } } } },
+} as const;
+
+/** 后台详情字段：允许内部字段，仅后台调用 */
+const ADMIN_DETAIL_SELECT = {
+  ...PUBLIC_LIST_SELECT,
+  content: true,
+  author: { select: { id: true, name: true, email: true, role: true } },
+  tags: { select: { tag: { select: { slug: true, name: true } } } },
+} as const;
+
+export class PostTransitionError extends Error {
+  readonly code: string;
+  constructor(code: string, message: string) {
+    super(message);
+    this.name = "PostTransitionError";
+    this.code = code;
+  }
+}
+
+export interface PostPage {
+  items: PublicPostListItem[];
+  page: number;
+  pageSize: number;
+  total: number;
+  pageCount: number;
+}
+
+export interface PublicPostListItem {
+  id: string;
+  slug: string;
+  title: string;
+  summary: string | null;
+  status: string;
+  isPinned: boolean;
+  publishedAt: Date | null;
+  createdAt: Date;
+  updatedAt: Date;
+  coverImage: string | null;
+  category: { slug: string; name: string } | null;
+}
+
+/** 公开文章列表（只返回已发布且发布时间已到的文章） */
+export async function listPublishedPosts(query: ListPostsQuery): Promise<PostPage> {
+  const prisma = getPrisma();
+  const { page, pageSize, categorySlug, tagSlug } = query;
+
+  const where = {
+    status: PostStatus.PUBLISHED,
+    publishedAt: { lte: new Date() },
+    ...(categorySlug ? { category: { slug: categorySlug } } : {}),
+    ...(tagSlug ? { tags: { some: { tag: { slug: tagSlug } } } } : {}),
+  };
+
+  // 计数与取页放在同一事务、同一隔离级别内，保证分页元数据与当页数据来自同一快照
+  const [total, items] = await prisma.$transaction(
+    [
+      prisma.post.count({ where }),
+      prisma.post.findMany({
+        where,
+        select: PUBLIC_LIST_SELECT,
+        // id 作为最终排序键：publishedAt/createdAt 相同也能稳定分页
+        orderBy: [{ isPinned: "desc" }, { publishedAt: "desc" }, { createdAt: "desc" }, { id: "asc" }],
+        skip: (page - 1) * pageSize,
+        take: pageSize,
+      }),
+    ],
+    { isolationLevel: Prisma.TransactionIsolationLevel.RepeatableRead },
+  );
+
+  return {
+    items: items as PublicPostListItem[],
+    page,
+    pageSize,
+    total,
+    pageCount: total === 0 ? 0 : Math.ceil(total / pageSize),
+  };
+}
+
+/** 公开详情：草稿 / 归档 / 未到发布时间的文章一律视为不存在 */
+export async function getPublicPostBySlug(slug: string) {
+  const prisma = getPrisma();
+  return prisma.post.findFirst({
+    where: {
+      slug,
+      status: PostStatus.PUBLISHED,
+      publishedAt: { lte: new Date() },
+    },
+    select: PUBLIC_DETAIL_SELECT,
+  });
+}
+
+/** 后台详情：可读取草稿与归档，仅允许后台调用方使用 */
+export async function getAdminPostBySlug(slug: string) {
+  const prisma = getPrisma();
+  return prisma.post.findUnique({
+    where: { slug },
+    select: ADMIN_DETAIL_SELECT,
+  });
+}
+
+/**
+ * 创建文章（含标签关联），单事务提交。
+ * - PUBLISHED 必须有 publishedAt（数据库 CHECK 同样会拒绝）
+ * - 标签关联通过批量写入，重复标签由联合主键拒绝
+ */
+export async function createPost(input: CreatePostInput, authorId: string) {
+  const prisma = getPrisma();
+  const publishedAt = input.status === PostStatus.PUBLISHED ? new Date() : null;
+
+  return prisma.$transaction(async (tx) => {
+    const post = await tx.post.create({
+      data: {
+        slug: input.slug,
+        title: input.title,
+        summary: input.summary ?? null,
+        content: input.content,
+        status: input.status,
+        categoryId: input.categoryId ?? null,
+        authorId,
+        coverImage: input.coverImage ?? null,
+        isPinned: input.isPinned,
+        publishedAt,
+      },
+      select: { id: true, slug: true, status: true, publishedAt: true },
+    });
+
+    if (input.tagIds.length > 0) {
+      await tx.postTag.createMany({
+        data: input.tagIds.map((tagId) => ({ postId: post.id, tagId })),
+      });
+    }
+
+    return post;
+  });
+}
+
+/**
+ * 发布文章，状态机：
+ *   DRAFT     → PUBLISHED：写入当前时间
+ *   ARCHIVED  → PUBLISHED：保留原 publishedAt（重新发布不改变首发时间）
+ *   PUBLISHED → PUBLISHED：幂等，不重置 publishedAt
+ * 其他状态（SUSPENDED 等未来状态）→ 拒绝
+ */
+export async function publishPost(id: string) {
+  const prisma = getPrisma();
+  return prisma.$transaction(async (tx) => {
+    const post = await tx.post.findUnique({
+      where: { id },
+      select: { id: true, slug: true, status: true, publishedAt: true },
+    });
+    if (!post) throw new PostTransitionError("NOT_FOUND", "文章不存在");
+
+    if (post.status === PostStatus.PUBLISHED) {
+      return post;
+    }
+
+    if (post.status !== PostStatus.DRAFT && post.status !== PostStatus.ARCHIVED) {
+      throw new PostTransitionError("INVALID_TRANSITION", `不允许从 ${post.status} 发布`);
+    }
+
+    const publishedAt = post.status === PostStatus.ARCHIVED ? post.publishedAt ?? new Date() : new Date();
+
+    return tx.post.update({
+      where: { id },
+      data: { status: PostStatus.PUBLISHED, publishedAt },
+      select: { id: true, slug: true, status: true, publishedAt: true },
+    });
+  });
+}
+
+/**
+ * 归档文章：只允许 PUBLISHED → ARCHIVED，保留 publishedAt 供历史查询。
+ * 草稿不能直接归档（没有发布历史），避免出现"归档但从未发布"的异常状态。
+ */
+export async function archivePost(id: string) {
+  const prisma = getPrisma();
+  return prisma.$transaction(async (tx) => {
+    const post = await tx.post.findUnique({
+      where: { id },
+      select: { id: true, slug: true, status: true, publishedAt: true },
+    });
+    if (!post) throw new PostTransitionError("NOT_FOUND", "文章不存在");
+    if (post.status === PostStatus.ARCHIVED) return post;
+    if (post.status !== PostStatus.PUBLISHED) {
+      throw new PostTransitionError("INVALID_TRANSITION", `不允许从 ${post.status} 归档`);
+    }
+    return tx.post.update({
+      where: { id },
+      data: { status: PostStatus.ARCHIVED },
+      select: { id: true, slug: true, status: true, publishedAt: true },
+    });
+  });
+}
+
+/** 分类/标签树（后台与前台共用，只读） */
+export async function listCategories() {
+  const prisma = getPrisma();
+  return prisma.category.findMany({
+    select: { id: true, slug: true, name: true, description: true, sortOrder: true },
+    orderBy: [{ sortOrder: "asc" }, { name: "asc" }],
+  });
+}

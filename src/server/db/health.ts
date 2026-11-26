@@ -1,79 +1,80 @@
-import { Pool } from "pg";
+import { getPrisma } from "./client";
 
 /**
- * 数据库就绪检查（R04）
+ * 数据库就绪检查（R04 + 健康检查补充整改）
  *
- * 与健康检查（api/healthz，仅进程存活）区分：
- * - 这里执行真实的 `SELECT 1` 查询，验证“能连上 + 能认证 + 能查询”三件事
- * - 连接失败、认证失败、查询失败、超时都返回 ok=false，由调用方转成 503
- * - 不向调用方返回连接串、SQL、异常堆栈或驱动错误原文
+ * 两层检查：
+ *   1. 连通性：SELECT 1，验证「连接建立 + 凭据认证 + 查询执行」
+ *   2. 业务 schema：确认迁移已应用且七张业务表可访问
+ *      —— 数据库可连接但表不存在时，部署阶段不能算成功
+ *
+ * 超时：Promise.race 只限制"等待时间"，不会取消已发出的查询。真正的取消依赖
+ * 驱动层 query_timeout / statement_timeout（见 client.ts），避免连接池被积压查询耗尽。
+ *
+ * 失败统一返回 ok=false，由路由转 503；响应体不含连接串、SQL 或异常堆栈。
  */
 const DEFAULT_TIMEOUT_MS = 3000;
 
 export interface DatabaseHealth {
   ok: boolean;
   latencyMs: number;
-}
-
-let sharedPool: Pool | null = null;
-
-function getPool(): Pool {
-  if (sharedPool) return sharedPool;
-
-  const connectionString = process.env.DATABASE_URL;
-  if (!connectionString) {
-    // 由调用方统一转成 ok=false；这里不打印任何连接信息
-    throw new Error("database not configured");
-  }
-
-  sharedPool = new Pool({
-    connectionString,
-    max: 2,
-    min: 0,
-    connectionTimeoutMillis: DEFAULT_TIMEOUT_MS,
-    idleTimeoutMillis: 30_000,
-    query_timeout: DEFAULT_TIMEOUT_MS,
-    allowExitOnIdle: true,
-  });
-
-  // 空闲连接的异步错误若不消费会让进程崩溃；这里吞掉，仅表现为就绪检查失败
-  sharedPool.on("error", () => {});
-
-  return sharedPool;
-}
-
-/** 关闭连接池（仅测试与进程优雅退出时使用） */
-export async function closeDatabase(): Promise<void> {
-  if (!sharedPool) return;
-  const pool = sharedPool;
-  sharedPool = null;
-  await pool.end().catch(() => {});
+  schemaReady: boolean;
 }
 
 export async function checkDatabase(timeoutMs = DEFAULT_TIMEOUT_MS): Promise<DatabaseHealth> {
   const startedAt = Date.now();
+  let timer: ReturnType<typeof setTimeout> | undefined;
+
+  const queries: Array<Promise<unknown>> = [];
+  const race = <T,>(p: Promise<T>) => {
+    queries.push(p);
+    return p;
+  };
 
   try {
-    const pool = getPool();
-    const query = pool.query("SELECT 1");
+    const client = getPrisma();
 
-    let timer: ReturnType<typeof setTimeout> | undefined;
+    const connectivity = race(client.$queryRaw`SELECT 1`);
+
+    // 单条查询同时验证七张业务表与迁移记录表是否存在；
+    // 用 to_regclass（catalog 解析）而不是 information_schema.tables：
+    // information_schema 会按当前账户权限过滤，应用账户对 _prisma_migrations
+    // 没有任何权限（R08 故意如此），用 information_schema 会永远判为未就绪。
+    const schema = race(
+      client.$queryRaw<Array<{ present: number; migrations: number }>>`
+        SELECT
+          num_nonnulls(
+            to_regclass('public.users'),
+            to_regclass('public.sessions'),
+            to_regclass('public.posts'),
+            to_regclass('public.categories'),
+            to_regclass('public.tags'),
+            to_regclass('public.post_tags'),
+            to_regclass('public.audit_logs')
+          ) AS present,
+          num_nonnulls(to_regclass('public._prisma_migrations')) AS migrations
+      `,
+    );
+
     const timeout = new Promise<never>((_, reject) => {
       timer = setTimeout(() => reject(new Error("database check timeout")), timeoutMs);
-      // 不因为探针超时把进程事件循环拖住
       (timer as unknown as { unref?: () => void }).unref?.();
     });
 
     try {
-      await Promise.race([query, timeout]);
+      const [, schemaRows] = (await Promise.race([
+        Promise.all([connectivity, schema]),
+        timeout,
+      ])) as [unknown, Array<{ present: number; migrations: number }>];
+      const row = schemaRows[0];
+      const schemaReady = Number(row?.present ?? 0) === 7 && Number(row?.migrations ?? 0) >= 1;
+      return { ok: schemaReady, latencyMs: Date.now() - startedAt, schemaReady };
     } finally {
       if (timer) clearTimeout(timer);
-      // 超时后查询仍可能在跑，确保连接归还，避免连接泄漏
-      query.catch(() => {});
+      // 超时后查询可能仍在进行，显式吞掉 rejection，避免未处理拒绝
+      for (const q of queries) q.catch(() => {});
     }
-
-    return { ok: true, latencyMs: Date.now() - startedAt };
   } catch {
-    return { ok: false, latencyMs: Date.now() - startedAt };
+    return { ok: false, latencyMs: Date.now() - startedAt, schemaReady: false };
   }
 }

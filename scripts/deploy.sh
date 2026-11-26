@@ -1,13 +1,18 @@
 #!/usr/bin/env bash
-# 生产部署（R01 门禁落地 + R03 不可变镜像 + R05 状态记录）
+# 生产部署（R01 门禁落地 + R03 不可变镜像 + R05/R10/R11/R12/R14/R18 整改）
 #
 # 关键保证：
-#   1. 只接受本仓库镜像的完整 digest 或 40 位 commit tag，拒绝 latest
-#   2. 拉取后校验镜像标签（source / revision）确认镜像确实由目标 commit 构建
-#   3. 通过 GitHub API 校验该 commit 在 main 上有成功的 pipeline 运行，否则拒绝部署
-#   4. 部署锁防并发；迁移与业务启动分离；迁移前强制备份
-#   5. 部署后等待 healthz + 容器内 readyz，并校验实际运行镜像 ID 与目标一致
-#   6. 记录 current / previous 与部署历史
+#   1. 应用镜像与迁移镜像分别校验引用形态，禁止混用（应用不得带 -migrate，迁移必须带）
+#   2. 生产优先使用完整 digest；出现 release-manifest.json 时交叉校验
+#      应用镜像 / 迁移镜像 / commit 三者一致
+#   3. APP_IMAGE 与 MIGRATE_IMAGE 在**整个部署事务内**保持同一取值，并持久化到
+#      state/images.env，避免重启或后续命令插值到旧版本
+#   4. 生产必须显式配置 MIGRATION_DATABASE_URL，禁止回退到应用账户连接串
+#   5. 迁移前强制备份（生产禁止 --skip-backup 绕过）
+#   6. 状态机 PENDING → MIGRATING → STARTING → VERIFYING → SUCCESS / FAILED，
+#      失败记录实际运行版本、失败阶段与迁移状态；迁移已成功但应用启动失败时
+#      不盲目回退数据库
+#   7. 部署后 healthz + 容器内 readyz（含业务表就绪）+ 运行镜像 ID 校验
 set -euo pipefail
 cd "$(dirname "$0")/.."
 # shellcheck source=scripts/lib.sh
@@ -15,33 +20,32 @@ cd "$(dirname "$0")/.."
 
 usage() {
   cat <<'EOF'
-用法: deploy.sh <image-ref> [选项]
+用法: deploy.sh <image-ref> --migrate-image <ref> [选项]
 
-  <image-ref>   必须是 ghcr.io/q19166039-gif/synapseai@sha256:<64hex>
-                或 ghcr.io/q19166039-gif/synapseai:<40 位 commit SHA>
+  <image-ref>   应用镜像：ghcr.io/...@sha256:<64hex> 或 ghcr.io/...:<40 位 commit SHA>
 
 选项:
-  --migrate-image <ref>  同时执行数据库迁移（迁移镜像，同样必须是 digest 或 commit tag）
-  --skip-backup          跳过迁移前备份（仅限明确知道无需备份的场景）
+  --migrate-image <ref>  迁移镜像（必须带 -migrate 标签或独立 digest）
+  --manifest <file>      发布清单 release-manifest.json，用于交叉校验 digest 与 commit
+  --skip-backup          仅非生产环境可用；生产环境直接拒绝
   --dry-run              只做校验并打印计划，不改动运行状态
-
-示例:
-  deploy.sh ghcr.io/q19166039-gif/synapseai@sha256:abc...
-  deploy.sh ghcr.io/q19166039-gif/synapseai:$(git rev-parse HEAD) \
-            --migrate-image ghcr.io/q19166039-gif/synapseai:$(git rev-parse HEAD)-migrate
+  --test-mode            CI 演练模式（仅 GITHUB_ACTIONS=true 时可用）
 EOF
 }
 
 IMAGE_REF=""
 MIGRATE_IMAGE=""
+MANIFEST=""
 SKIP_BACKUP=0
 DRY_RUN=0
 
 while [ $# -gt 0 ]; do
   case "$1" in
     --migrate-image) shift; MIGRATE_IMAGE="${1:-}"; [ -n "$MIGRATE_IMAGE" ] || die "--migrate-image 需要镜像引用" ;;
+    --manifest) shift; MANIFEST="${1:-}"; [ -n "$MANIFEST" ] || die "--manifest 需要文件路径" ;;
     --skip-backup) SKIP_BACKUP=1 ;;
     --dry-run) DRY_RUN=1 ;;
+    --test-mode) DEPLOY_TEST_MODE=1 ;;
     -h|--help) usage; exit 0 ;;
     -*) die "未知参数: $1" ;;
     *) [ -z "$IMAGE_REF" ] || die "只能指定一个镜像引用"; IMAGE_REF="$1" ;;
@@ -49,93 +53,176 @@ while [ $# -gt 0 ]; do
   shift
 done
 
-[ -n "$IMAGE_REF" ] || { usage; die "必须指定镜像引用"; }
+[ -n "$IMAGE_REF" ] || { usage; die "必须指定应用镜像引用"; }
+[ -n "$MIGRATE_IMAGE" ] || die "必须指定 --migrate-image（部署与迁移必须同版本，禁止不带迁移镜像上线）"
 [ -f "$COMPOSE_FILE" ] || die "缺少 $COMPOSE_FILE"
 [ -f "$ENV_FILE" ] || die "缺少 $ENV_FILE"
 
+assert_test_mode_allowed
 require_cmd docker curl python3 flock
 acquire_lock
 
-IMAGE_KIND="$(parse_image_ref "$IMAGE_REF")"
-log "目标镜像: $IMAGE_REF ($IMAGE_KIND)"
+# --- 0. 引用形态校验（R10：应用 / 迁移分别校验，禁止混用）---
+APP_KIND="$(parse_app_image_ref "$IMAGE_REF")"
+MIG_KIND="$(parse_migrate_image_ref "$MIGRATE_IMAGE")"
+log "应用镜像: $IMAGE_REF ($APP_KIND)"
+log "迁移镜像: $MIGRATE_IMAGE ($MIG_KIND)"
 
-# --- 1. 拉取并校验镜像来源，得到镜像内记录的 commit ---
-IMAGE_COMMIT="$(pull_and_verify_source "$IMAGE_REF")"
-log "镜像 revision 标签: $IMAGE_COMMIT"
-
-if [ "$IMAGE_KIND" = "tag" ]; then
-  REF_COMMIT="${IMAGE_REF##*:}"
-  [ "$REF_COMMIT" = "$IMAGE_COMMIT" ] \
-    || die "tag($REF_COMMIT) 与镜像 revision 标签($IMAGE_COMMIT) 不一致，拒绝部署"
+# 生产必须使用迁移账户连接串（R11）；正式部署必须提供发布清单并使用完整 digest（R20）
+if [ "$DEPLOY_ENV" = "production" ] && [ "$DEPLOY_TEST_MODE" != "1" ]; then
+  grep -qE '^MIGRATION_DATABASE_URL=.*[^ ]' "$ENV_FILE" || die "生产环境必须在 $ENV_FILE 显式配置 MIGRATION_DATABASE_URL（禁止回退到应用账户连接串）"
+  [ -n "$MANIFEST" ] || die "生产部署必须提供 --manifest release-manifest.json（含 appDigest / migrateDigest / commit）"
 fi
 
-REPO_DIGEST="$(image_repo_digest "$IMAGE_REF")"
-[ -n "$REPO_DIGEST" ] || die "无法读取镜像 repo digest"
-IMAGE_DIGEST="${REPO_DIGEST##*@}"
-log "镜像 digest: $IMAGE_DIGEST"
+# --- 1. 拉取并校验镜像来源 ---
+APP_COMMIT="$(pull_and_verify_source "$IMAGE_REF" "应用")"
+MIG_COMMIT="$(pull_and_verify_source "$MIGRATE_IMAGE" "迁移")"
 
-if [ "$IMAGE_KIND" = "digest" ]; then
-  [ "${IMAGE_REF##*@}" = "$IMAGE_DIGEST" ] || die "拉取到的 digest($IMAGE_DIGEST) 与目标不一致"
+if [ "$APP_KIND" = "tag" ]; then
+  [ "${IMAGE_REF##*:}" = "$APP_COMMIT" ] || die "应用镜像 tag 与 revision 标签不一致"
+fi
+if [ "$MIG_KIND" = "tag" ]; then
+  [ "${MIGRATE_IMAGE##*:}" = "${MIG_COMMIT}-migrate" ] || die "迁移镜像 tag 与 revision 标签不一致"
 fi
 
-# --- 2. CI 门禁：同一 commit 必须存在成功的 pipeline 运行 ---
-CI_URL="$(verify_ci_success "$IMAGE_COMMIT")" || die "commit $IMAGE_COMMIT 未通过 CI，拒绝部署"
+if [ -n "$APP_COMMIT" ] && [ -n "$MIG_COMMIT" ]; then
+  [ "$APP_COMMIT" = "$MIG_COMMIT" ] || die "应用镜像 commit($APP_COMMIT) 与迁移镜像 commit($MIG_COMMIT) 不一致"
+fi
+
+APP_IMAGE_DIGEST="$(resolve_image_digest "$IMAGE_REF")"
+MIGRATE_IMAGE_DIGEST="$(resolve_image_digest "$MIGRATE_IMAGE")"
+log "应用 digest: $APP_IMAGE_DIGEST"
+log "迁移 digest: $MIGRATE_IMAGE_DIGEST"
+
+if [ "$APP_KIND" = "digest" ]; then
+  [ "${IMAGE_REF##*@}" = "$APP_IMAGE_DIGEST" ] || die "拉取到的应用 digest 与目标不一致"
+fi
+if [ "$MIG_KIND" = "digest" ]; then
+  [ "${MIGRATE_IMAGE##*@}" = "$MIGRATE_IMAGE_DIGEST" ] || die "拉取到的迁移 digest 与目标不一致"
+fi
+require_production_digest_refs "$IMAGE_REF" "$MIGRATE_IMAGE"
+
+DEPLOY_COMMIT="${APP_COMMIT:-${MANIFEST_COMMIT:-}}"
+if [ -n "$MANIFEST" ]; then
+  MANIFEST_APP="$(MANIFEST_JSON="$(cat "$MANIFEST")" python3 -c 'import json,os;print(json.loads(os.environ["MANIFEST_JSON"]).get("commit",""))')"
+  DEPLOY_COMMIT="${DEPLOY_COMMIT:-$MANIFEST_APP}"
+  verify_release_manifest "$MANIFEST" "$APP_IMAGE_DIGEST" "$MIGRATE_IMAGE_DIGEST" "$DEPLOY_COMMIT" >/dev/null \
+    || die "发布清单校验失败（应用/迁移镜像与 commit 不对应）"
+  log "发布清单校验通过：$MANIFEST"
+fi
+
+[ -n "$DEPLOY_COMMIT" ] || die "无法确定部署 commit（缺少镜像 revision 标签与 manifest）"
+
+# --- 2. CI 门禁 ---
+CI_URL="$(verify_ci_success "$DEPLOY_COMMIT")" || die "commit $DEPLOY_COMMIT 未通过 CI，拒绝部署"
 log "CI 运行: $CI_URL"
 
-# --- 3. 迁移镜像（可选）同样要求不可变引用 ---
-if [ -n "$MIGRATE_IMAGE" ]; then
-  MIG_KIND="$(parse_image_ref "$MIGRATE_IMAGE")"
-  docker pull -q "$MIGRATE_IMAGE" >/dev/null || die "迁移镜像拉取失败"
-  MIG_REVISION="$(image_label "$MIGRATE_IMAGE" org.opencontainers.image.revision)"
-  [ "$MIG_REVISION" = "$IMAGE_COMMIT" ] \
-    || die "迁移镜像 revision($MIG_REVISION) 与应用镜像 commit($IMAGE_COMMIT) 不一致"
-  log "迁移镜像校验通过: $MIGRATE_IMAGE ($MIG_KIND)"
-fi
+# --- 3. 整个事务内固定镜像变量（R10/R12/R19）---
+# 目标镜像只通过当前进程环境变量传递给 compose，**验收前不写 images.env**：
+# 一旦写入，宿主机重启或后续手工 `compose up` 就会把未验收的镜像当成正式版本。
+APP_IMAGE="$IMAGE_REF"
+export APP_IMAGE MIGRATE_IMAGE
 
-# --- 4. 记录部署前版本 ---
 CURRENT_IMAGE="$(release_field current image)"
 CURRENT_DIGEST="$(release_field current digest)"
 log "部署前版本: ${CURRENT_IMAGE:-未记录} ${CURRENT_DIGEST:-}"
 
 if [ "$DRY_RUN" -eq 1 ]; then
-  log "dry-run：校验全部通过，未做任何变更"
+  log "dry-run：校验全部通过，未做任何变更（不写 deploy-state / images.env / release.json）"
+  log "  计划应用镜像: $APP_IMAGE ($APP_IMAGE_DIGEST)"
+  log "  计划迁移镜像: $MIGRATE_IMAGE ($MIGRATE_IMAGE_DIGEST)"
+  log "  计划 commit  : $DEPLOY_COMMIT"
   exit 0
 fi
 
-# --- 5. 迁移前备份（必须在任何结构变更前完成）---
+set_state PENDING "validate" "开始校验镜像与门禁"
+FAIL_STAGE="validate"
+# 任意阶段失败（含 die 的显式 exit）都落一条 FAILED 状态：
+# 记录目标版本、实际运行版本与迁移状态；**不写 release.json / images.env**，
+# 未验收的镜像绝不会被记为正式成功版本（R19）
+on_exit() {
+  local rc="${1:-1}"
+  [ "$rc" -ne 0 ] || return 0
+  set +e
+  trap - EXIT
+  # 先落 FAILED（不依赖任何 docker/psql 探测），再补迁移状态：保证退出码非 0 时状态一定翻转
+  MIGRATION_STATE="unknown"
+  set_state FAILED "${FAIL_STAGE:-unknown}" "部署失败（exit=$rc）" || warn "无法写入失败状态"
+  MIGRATION_STATE="$(migration_state_summary 20 2>/dev/null)" || MIGRATION_STATE="unknown"
+  set_state FAILED "${FAIL_STAGE:-unknown}" "部署失败（exit=$rc，迁移状态=${MIGRATION_STATE}）" || warn "无法写入失败状态"
+  exit "$rc"
+}
+trap 'rc=$?; on_exit "$rc"' EXIT
+
+# 事务开始后，任何 die 都必须先把状态落 FAILED，再退出（避免只留下 MIGRATING 卡死）
+die() {
+  set +e
+  MIGRATION_STATE="unknown"
+  set_state FAILED "${FAIL_STAGE:-unknown}" "$*" >/dev/null 2>&1 || true
+  printf '[deploy] 错误: %s\n' "$*" >&2
+  exit 1
+}
+
+# --- 4. 数据库就绪 + 角色初始化（角色必须先于迁移存在，备份也依赖数据库在线）---
+FAIL_STAGE="roles-bootstrap"
+set_state MIGRATING "roles-bootstrap" "启动数据库并初始化角色"
+log "启动数据库并初始化角色"
+compose up -d postgres
+wait_service_healthy postgres 120
+./scripts/db-bootstrap-roles.sh
+
+# --- 5. 迁移前备份（生产禁止跳过）---
+FAIL_STAGE="backup"
 if [ "$SKIP_BACKUP" -eq 1 ]; then
-  warn "已跳过迁移前备份（--skip-backup）"
+  [ "$DEPLOY_ENV" != "production" ] || die "生产环境禁止 --skip-backup：迁移前必须完成备份"
+  warn "已跳过迁移前备份（非生产环境，--skip-backup）"
 else
   log "执行迁移前备份"
   ./scripts/backup.sh
 fi
 
-# --- 6. 数据库迁移（与应用启动分离）---
-if [ -n "$MIGRATE_IMAGE" ]; then
-  log "执行迁移: $MIGRATE_IMAGE"
-  MIGRATE_IMAGE="$MIGRATE_IMAGE" compose --profile tools run --rm migrator
-else
-  log "本次未指定迁移镜像，跳过迁移步骤"
+# --- 6. 迁移（与应用启动分离）---
+FAIL_STAGE="migrating"
+set_state MIGRATING "migrating" "执行数据库迁移：$MIGRATE_IMAGE"
+log "执行迁移: $MIGRATE_IMAGE"
+# 先确认数据库没有领先于本次目标版本的迁移，避免把旧 commit 部署到已升级的库
+assert_migration_history_not_ahead
+if ! run_migrator "migrate deploy"; then
+  FAIL_STAGE="migrating"
+  die "数据库迁移失败（迁移镜像 ${MIGRATE_IMAGE}）；应用不会被替换"
 fi
 
-# --- 7. 启动新版本 ---
-log "启动应用容器"
-APP_IMAGE="$IMAGE_REF" compose up -d --remove-orphans
+# 迁移后补逐表授权（roles.sql 幂等，建表后再次执行才生效）
+./scripts/db-bootstrap-roles.sh
+MIGRATION_STATE="applied"
 
-# --- 8. 就绪校验 ---
-wait_http_200 "$HEALTH_URL" 90 "healthz"
+# --- 7. 启动应用 ---
+FAIL_STAGE="starting"
+set_state STARTING "starting" "启动应用容器：$APP_IMAGE"
+log "启动应用容器"
+compose up -d --remove-orphans
+
+# --- 8. 验证 ---
+FAIL_STAGE="verifying"
+set_state VERIFYING "verifying" "等待 healthz 与 readyz"
+wait_http_200 "$HEALTH_URL" 150 "healthz"
 log "healthz 通过"
-wait_readyz 60
-log "readyz 通过（数据库真实查询）"
+wait_readyz 90
+log "readyz 通过（数据库真实查询 + 业务表就绪）"
 
 RUNNING_ID="$(verify_running_image "$IMAGE_REF")"
 log "运行镜像 ID 校验通过: $RUNNING_ID"
 
-# --- 9. 记录部署后版本 ---
-write_release "$IMAGE_REF" "$IMAGE_DIGEST" "$IMAGE_COMMIT" "$CI_URL"
+# --- 9. 验收通过后才更新正式版本记录（R19）---
+persist_images "$APP_IMAGE" "$APP_IMAGE_DIGEST" "$MIGRATE_IMAGE" "$MIGRATE_IMAGE_DIGEST"
+write_release "$APP_IMAGE" "$APP_IMAGE_DIGEST" "$DEPLOY_COMMIT" "$CI_URL" "$MIGRATE_IMAGE" "$MIGRATE_IMAGE_DIGEST"
+MIGRATION_STATE="applied"
+set_state SUCCESS "completed" "部署成功"
 log "部署完成"
-log "  image    : $IMAGE_REF"
-log "  digest   : $IMAGE_DIGEST"
-log "  commit   : $IMAGE_COMMIT"
+log "  app      : $APP_IMAGE"
+log "  app digest: $APP_IMAGE_DIGEST"
+log "  migrate  : $MIGRATE_IMAGE"
+log "  migrate digest: $MIGRATE_IMAGE_DIGEST"
+log "  commit   : $DEPLOY_COMMIT"
 log "  ci       : $CI_URL"
 log "  上一版本 : ${CURRENT_IMAGE:-无}"

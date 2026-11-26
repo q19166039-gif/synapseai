@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
-# 部署/回滚公共函数（R01/R03/R05）
-# 只在目标服务器（大阪 /opt/synapseai）执行，不在 CI 里跑。
+# 部署/回滚公共函数（R01/R03/R05 + R10/R11/R12/R14/R18 整改）
+# 只在目标服务器（大阪 /opt/synapseai）或 CI 部署演练中执行。
 set -euo pipefail
 
 REPO_SLUG="${REPO_SLUG:-q19166039-gif/synapseai}"
@@ -9,22 +9,44 @@ COMPOSE_FILE="${COMPOSE_FILE:-compose.prod.yaml}"
 ENV_FILE="${ENV_FILE:-.env}"
 STATE_DIR="${STATE_DIR:-state}"
 RELEASE_FILE="$STATE_DIR/release.json"
+STATE_FILE="$STATE_DIR/deploy-state.json"
+IMAGES_ENV_FILE="$STATE_DIR/images.env"
 HISTORY_FILE="$STATE_DIR/deploy-history.log"
 DEPLOY_LOCK="${DEPLOY_LOCK:-/var/lock/synapseai-deploy.lock}"
 HEALTH_URL="${HEALTH_URL:-http://127.0.0.1:8000/api/healthz}"
 GH_API="${GH_API:-https://api.github.com}"
+DEPLOY_ENV="${DEPLOY_ENV:-production}"
+# CI 演练模式：允许使用本地已加载镜像并跳过远端门禁（仅 GITHUB_ACTIONS 或显式 --test-mode 可用）
+DEPLOY_TEST_MODE="${DEPLOY_TEST_MODE:-0}"
 
 log() { printf '[deploy] %s\n' "$*"; }
 warn() { printf '[deploy] 警告: %s\n' "$*" >&2; }
 die() { printf '[deploy] 错误: %s\n' "$*" >&2; exit 1; }
 
-compose() { docker compose -f "$COMPOSE_FILE" --env-file "$ENV_FILE" "$@"; }
+# compose 的镜像来源优先级：当前进程环境变量 > state/images.env > .env
+# 部署事务内 APP_IMAGE/MIGRATE_IMAGE 由调用方 export，绝不提前写入 images.env；
+# 只有验收通过后 images.env 才被更新（R19 状态与正式版本分离）。
+compose() {
+  local args=(-f "$COMPOSE_FILE" --env-file "$ENV_FILE")
+  if [ -z "${APP_IMAGE:-}" ] || [ -z "${MIGRATE_IMAGE:-}" ]; then
+    [ -f "$IMAGES_ENV_FILE" ] && args+=(--env-file "$IMAGES_ENV_FILE")
+  fi
+  docker compose "${args[@]}" "$@"
+}
 
 require_cmd() {
   local c
   for c in "$@"; do
     command -v "$c" >/dev/null 2>&1 || die "缺少命令: $c"
   done
+}
+
+assert_test_mode_allowed() {
+  [ "$DEPLOY_TEST_MODE" = "1" ] || return 0
+  if [ "${GITHUB_ACTIONS:-}" = "true" ] || [ "${DEPLOY_TEST_ALLOW:-}" = "1" ]; then
+    return 0
+  fi
+  die "DEPLOY_TEST_MODE 只允许在 CI 演练中使用（需要 GITHUB_ACTIONS=true 或 DEPLOY_TEST_ALLOW=1）"
 }
 
 acquire_lock() {
@@ -50,33 +72,33 @@ gh_get() { # $1=API path
     "$GH_API$1"
 }
 
-# 校验镜像引用形态：只接受本仓库 + 完整 digest 或 40 位 commit tag
-# 返回：digest | tag
-parse_image_ref() {
-  local ref="$1" hex
-  [ -n "$ref" ] || die "镜像引用为空"
+# --- 镜像引用校验（R10：应用镜像与迁移镜像分别校验，禁止混用）---
+parse_image_ref_common() { # $1=ref $2=允许的后缀(空或 -migrate) $3=用途
+  local ref="$1" suffix="$2" kind="$3" hex
+  [ -n "$ref" ] || die "${kind}镜像引用为空"
   case "$ref" in
     "$IMAGE_REPO"@sha256:*)
       hex="${ref##*@sha256:}"
-      case "$hex" in
-        *[!0-9a-f]*|"") die "digest 非法：$ref" ;;
-      esac
-      [ "${#hex}" -eq 64 ] || die "digest 长度必须为 64 位十六进制：$ref"
+      case "$hex" in *[!0-9a-f]*|"") die "${kind}镜像 digest 非法：$ref" ;; esac
+      [ "${#hex}" -eq 64 ] || die "${kind}镜像 digest 长度必须为 64 位十六进制：$ref"
+      # digest 引用无法携带标签后缀，改用 manifest 交叉校验来区分应用/迁移镜像
       printf 'digest'
       ;;
     "$IMAGE_REPO":*)
-      hex="${ref##*:}"
-      case "$hex" in
-        *[!0-9a-f]*|"") die "tag 非法（禁止 latest/main 等可变标签）：$ref" ;;
-      esac
-      [ "${#hex}" -eq 40 ] || die "tag 必须是 40 位 commit SHA：$ref"
+      local tag="${ref##*:}"
+      [ "$suffix" = "-migrate" ] && { case "$tag" in *-migrate) : ;; *) die "${kind}镜像 must 以 -migrate 结尾：$ref" ;; esac; }
+      [ "$suffix" = "" ] && { case "$tag" in *-migrate) die "应用镜像不允许使用迁移镜像标签：$ref" ;; esac; }
+      hex="${tag%-migrate}"
+      case "$hex" in *[!0-9a-f]*|"") die "${kind}镜像 tag 非法（禁止可变标签）：$ref" ;; esac
+      [ "${#hex}" -eq 40 ] || die "${kind}镜像 tag 必须是 40 位 commit SHA（迁移镜像可带 -migrate）：$ref"
       printf 'tag'
       ;;
-    *)
-      die "镜像必须来自 $IMAGE_REPO，且形如 $IMAGE_REPO@sha256:<64hex> 或 $IMAGE_REPO:<40hex>"
-      ;;
+    *) die "${kind}镜像必须来自 $IMAGE_REPO，且形如 $IMAGE_REPO@sha256:<64hex> 或 $IMAGE_REPO:<40hex>${suffix}" ;;
   esac
 }
+
+parse_app_image_ref() { parse_image_ref_common "$1" "" "应用"; }
+parse_migrate_image_ref() { parse_image_ref_common "$1" "-migrate" "迁移"; }
 
 image_label() { # $1=ref $2=label
   docker image inspect --format "{{ index .Config.Labels \"$2\" }}" "$1" 2>/dev/null || true
@@ -86,30 +108,46 @@ image_repo_digest() { # $1=ref -> repo@digest
   docker image inspect --format '{{ index .RepoDigests 0 }}' "$1" 2>/dev/null || true
 }
 
+# 取镜像的不可变 digest：优先 registry repo digest；本地加载镜像退化为镜像 ID（CI 演练用）
+resolve_image_digest() { # $1=ref
+  local ref="$1" repo_digest image_id
+  repo_digest="$(image_repo_digest "$ref")"
+  if [ -n "$repo_digest" ]; then printf '%s' "${repo_digest##*@}"; return 0; fi
+  image_id="$(docker image inspect --format '{{.Id}}' "$ref" 2>/dev/null || true)"
+  [ -n "$image_id" ] || die "无法读取镜像 digest：$ref"
+  printf '%s' "$image_id"
+}
+
 # 拉取镜像并校验来源标签（org.opencontainers.image.source / revision）
-pull_and_verify_source() { # $1=ref -> stdout: commit sha
-  local ref="$1" source revision expected_commit=""
-  docker pull -q "$ref" >/dev/null || die "镜像拉取失败：$ref（检查 GHCR 凭据/权限）"
+pull_and_verify_source() { # $1=ref $2=kind -> stdout: commit sha
+  local ref="$1" kind="${2:-应用}" source revision
+  if [ "$DEPLOY_TEST_MODE" = "1" ]; then
+    docker image inspect "$ref" >/dev/null 2>&1 || die "${kind}镜像未加载：$ref"
+  else
+    docker pull -q "$ref" >/dev/null || die "${kind}镜像拉取失败：$ref（检查 GHCR 凭据/权限）"
+  fi
 
   source="$(image_label "$ref" org.opencontainers.image.source)"
   revision="$(image_label "$ref" org.opencontainers.image.revision)"
+  if [ "$DEPLOY_TEST_MODE" = "1" ] && [ -z "$source" ] && [ -z "$revision" ]; then
+    # 演练镜像由 CI 本地构建，可能没有 OCI 标签；由调用方通过 manifest 提供 commit
+    printf ''
+    return 0
+  fi
 
   case "$source" in
     *"$REPO_SLUG"*) : ;;
-    *) die "镜像来源标签不符：source=$source（期望包含 $REPO_SLUG）" ;;
+    *) die "${kind}镜像来源标签不符：source=$source（期望包含 $REPO_SLUG）" ;;
   esac
-
-  case "$revision" in
-    *[!0-9a-f]*|"") die "镜像缺少合法 org.opencontainers.image.revision 标签" ;;
-  esac
-  [ "${#revision}" -eq 40 ] || die "镜像 revision 标签不是 40 位 commit SHA：$revision"
-
+  case "$revision" in *[!0-9a-f]*|"") die "${kind}镜像缺少合法 org.opencontainers.image.revision 标签" ;; esac
+  [ "${#revision}" -eq 40 ] || die "${kind}镜像 revision 标签不是 40 位 commit SHA：$revision"
   printf '%s' "$revision"
 }
 
 # 校验该 commit 在 main 上存在成功的 pipeline 运行（R01 门禁的服务端落地）
 verify_ci_success() { # $1=commit -> stdout: run html_url
   local commit="$1" json
+  if [ "$DEPLOY_TEST_MODE" = "1" ]; then printf 'test-mode'; return 0; fi
   json="$(gh_get "/repos/$REPO_SLUG/actions/runs?head_sha=$commit&per_page=30")" || die "无法查询 CI 运行状态"
   CI_JSON="$json" python3 - "$commit" <<'PY'
 import json, os, sys
@@ -130,29 +168,84 @@ print(ok[0]["html_url"])
 PY
 }
 
+# --- 发布清单（R10/R20）：appDigest / migrateDigest / commit 三者必须齐全且互相对应 ---
+# 缺任一字段都失败：不允许「只有应用 digest、迁移镜像靠标签猜」的清单通过。
+verify_release_manifest() { # $1=manifest json path $2=app digest $3=migrate digest $4=commit
+  local manifest="$1" app_digest="$2" migrate_digest="$3" commit="$4"
+  [ -r "$manifest" ] || die "发布清单不可读：$manifest"
+  MANIFEST_JSON="$(cat "$manifest")" python3 - "$app_digest" "$migrate_digest" "$commit" <<'PY'
+import json, os, re, sys
+app, migrate, commit = sys.argv[1:4]
+data = json.loads(os.environ["MANIFEST_JSON"])
+if not isinstance(data, dict):
+    print("发布清单根节点必须是对象", file=sys.stderr)
+    sys.exit(4)
+
+SHA256 = re.compile(r"^sha256:[0-9a-f]{64}$")
+
+def norm(value):
+    text = "" if value is None else str(value)
+    return text.split("@")[-1]
+
+errors = []
+for field in ("appDigest", "migrateDigest", "commit"):
+    if field not in data or data[field] in (None, ""):
+        errors.append(f"发布清单缺少 {field}（必须同时包含 appDigest / migrateDigest / commit）")
+if not errors:
+    if not SHA256.match(str(data["appDigest"])):
+        errors.append(f"appDigest 不是完整 sha256 digest：{data['appDigest']}")
+    if not SHA256.match(str(data["migrateDigest"])):
+        errors.append(f"migrateDigest 不是完整 sha256 digest：{data['migrateDigest']}")
+    if not re.match(r"^[0-9a-f]{40}$", str(data["commit"])):
+        errors.append(f"commit 不是 40 位 commit SHA：{data['commit']}")
+    if norm(data["appDigest"]) != norm(app):
+        errors.append(f"清单应用镜像 digest 不一致：{data['appDigest']} != {app}")
+    if norm(data["migrateDigest"]) != norm(migrate):
+        errors.append(f"清单迁移镜像 digest 不一致：{data['migrateDigest']} != {migrate}")
+    if str(data["commit"]) != commit:
+        errors.append(f"清单 commit 不一致：{data['commit']} != {commit}")
+
+if errors:
+    for e in errors: print(e, file=sys.stderr)
+    sys.exit(4)
+print("manifest-ok")
+PY
+}
+
+# 生产（非演练）必须使用完整 digest 引用；标签只允许在 CI 演练里出现
+require_production_digest_refs() { # $1=app ref $2=migrate ref
+  [ "$DEPLOY_ENV" = "production" ] || return 0
+  [ "$DEPLOY_TEST_MODE" != "1" ] || return 0
+  case "$1" in
+    *@sha256:*) : ;;
+    *) die "生产部署必须使用应用镜像完整 digest 引用（当前：$1）" ;;
+  esac
+  case "$2" in
+    *@sha256:*) : ;;
+    *) die "生产部署必须使用迁移镜像完整 digest 引用（当前：$2）" ;;
+  esac
+}
+
 wait_http_200() { # $1=url $2=timeout seconds $3=描述
   local url="$1" timeout="${2:-90}" desc="${3:-$1}" deadline
   deadline=$(( $(date +%s) + timeout ))
   while [ "$(date +%s)" -lt "$deadline" ]; do
-    if curl -fsS --max-time 5 "$url" >/dev/null 2>&1; then
-      return 0
-    fi
+    if curl -fsS --max-time 5 "$url" >/dev/null 2>&1; then return 0; fi
     sleep 2
   done
   die "${desc} 在 ${timeout}s 内未通过：$url"
 }
 
-# readyz 被 Caddy 屏蔽在公网入口，只能在容器内探测
+# readyz 被 Caddy 屏蔽在公网入口，只能在容器内探测；要求 schema 也就绪
 wait_readyz() { # $1=timeout
-  local timeout="${1:-60}" deadline
+  local timeout="${1:-60}" deadline body
   deadline=$(( $(date +%s) + timeout ))
   while [ "$(date +%s)" -lt "$deadline" ]; do
-    if compose exec -T app wget -q -O- http://127.0.0.1:3000/api/readyz >/dev/null 2>&1; then
-      return 0
-    fi
+    body="$(compose exec -T app wget -q -O- http://127.0.0.1:3000/api/readyz 2>/dev/null || true)"
+    if printf '%s' "$body" | grep -q '"status":"ready"'; then return 0; fi
     sleep 2
   done
-  die "容器内 /api/readyz 在 ${timeout}s 内仍为 503（数据库不可用或凭据错误）"
+  die "容器内 /api/readyz 在 ${timeout}s 内未就绪（数据库不可用、凭据错误或业务表缺失）"
 }
 
 # 校验容器实际运行的镜像与目标一致（不能只看 HTTP 200）
@@ -166,21 +259,168 @@ verify_running_image() { # $1=ref
   printf '%s' "$running_id"
 }
 
-read_release() { # -> stdout JSON（无文件时输出 {}）
-  if [ -r "$RELEASE_FILE" ]; then cat "$RELEASE_FILE"; else printf '{}'; fi
+read_release() { if [ -r "$RELEASE_FILE" ]; then cat "$RELEASE_FILE"; else printf '{}'; fi; }
+
+# 持久化镜像引用：写 state/images.env，保证 compose 后续/重启后仍用同一版本
+persist_images() { # $1=app ref $2=app digest $3=migrate ref $4=migrate digest
+  mkdir -p "$STATE_DIR"
+  local tmp
+  tmp="$(mktemp "$STATE_DIR/images.XXXXXX")"
+  {
+    printf 'APP_IMAGE=%s\n' "$1"
+    printf 'APP_IMAGE_DIGEST=%s\n' "$2"
+    printf 'MIGRATE_IMAGE=%s\n' "$3"
+    printf 'MIGRATE_IMAGE_DIGEST=%s\n' "$4"
+  } > "$tmp"
+  mv "$tmp" "$IMAGES_ENV_FILE"
+  chmod 600 "$IMAGES_ENV_FILE"
 }
 
-# 原子写入发布状态（保留 current 与 previous）
-write_release() { # $1=image $2=digest $3=commit $4=ci_url
-  local image="$1" digest="$2" commit="$3" ci_url="$4" prev_json tmp
+# 部署状态机（R14/R19）：PENDING / MIGRATING / STARTING / VERIFYING / SUCCESS / FAILED
+# 记录三类版本信息，便于失败后人工判断：
+#   target  —— 本次要部署的镜像（ref + digest）与 commit
+#   running —— 失败瞬间实际在运行的 app 容器镜像（不是目标镜像）
+#   migration —— 数据库迁移状态（applied / pending / unknown / error）
+set_state() { # $1=status $2=stage $3=detail
   mkdir -p "$STATE_DIR"
-  [ -d "$STATE_DIR" ] || die "无法创建状态目录 $STATE_DIR"
+  local status="$1" stage="$2" detail="${3:-}" tmp
+  local running_id="" running_ref=""
+  running_id="$(running_app_image_id || true)"
+  if [ -n "$running_id" ]; then
+    running_ref="$(docker image inspect --format '{{ index .RepoTags 0 }}' "$running_id" 2>/dev/null || true)"
+  fi
+  tmp="$(mktemp "$STATE_DIR/state.XXXXXX")"
+  STATE_STATUS="$status" STATE_STAGE="$stage" STATE_DETAIL="$detail" \
+  APP_REF="${APP_IMAGE:-}" APP_DIGEST="${APP_IMAGE_DIGEST:-}" \
+  MIG_REF="${MIGRATE_IMAGE:-}" MIG_DIGEST="${MIGRATE_IMAGE_DIGEST:-}" \
+  DEPLOY_COMMIT_ENV="${DEPLOY_COMMIT:-}" \
+  RUNNING_ID="$running_id" RUNNING_REF="${RUNNING_REF_OVERRIDE:-$running_ref}" \
+  MIGRATION_STATE="${MIGRATION_STATE:-unknown}" \
+  python3 > "$tmp" <<'PY'
+import datetime, json, os
+now = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+target = {
+    "app": {"ref": os.environ.get("APP_REF", ""), "digest": os.environ.get("APP_DIGEST", "")},
+    "migrate": {"ref": os.environ.get("MIG_REF", ""), "digest": os.environ.get("MIG_DIGEST", "")},
+    "commit": os.environ.get("DEPLOY_COMMIT_ENV", ""),
+}
+running = {
+    "app": {"ref": os.environ.get("RUNNING_REF", ""), "imageId": os.environ.get("RUNNING_ID", "")},
+    "appIsTarget": bool(os.environ.get("RUNNING_ID")) and os.environ.get("RUNNING_ID") == os.environ.get("APP_IMAGE_DIGEST", ""),
+}
+state = {
+    "status": os.environ["STATE_STATUS"],
+    "stage": os.environ["STATE_STAGE"],
+    "detail": os.environ["STATE_DETAIL"],
+    "target": target,
+    "running": running,
+    "migration": {"status": os.environ.get("MIGRATION_STATE", "unknown")},
+    # 兼容旧字段（历史脚本/演练断言使用）
+    "app": target["app"],
+    "migrate": target["migrate"],
+    "updatedAt": now,
+}
+print(json.dumps(state, indent=2, ensure_ascii=False))
+PY
+  mv "$tmp" "$STATE_FILE"
+  chmod 600 "$STATE_FILE"
+  printf '%s %s %s %s\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$status" "$stage" "${detail//$'\n'/ }" >> "$HISTORY_FILE"
+  chmod 600 "$HISTORY_FILE" 2>/dev/null || true
+}
+
+# 当前实际运行的 app 容器镜像 ID（没有容器时输出空）
+running_app_image_id() {
+  local cid
+  cid="$(compose ps -q app 2>/dev/null | head -n1 || true)"
+  [ -n "$cid" ] || return 0
+  docker inspect --format '{{.Image}}' "$cid" 2>/dev/null || true
+}
+
+# 数据库迁移状态摘要：用当前事务里的迁移镜像跑 `prisma migrate status`（超时保护）
+# 输出 applied / pending / error / unknown（不打印连接串）
+migration_state_summary() { # $1=timeout seconds
+  local timeout="${1:-20}" log rc
+  [ -n "${MIGRATE_IMAGE:-}" ] || { printf 'unknown'; return 0; }
+  log="$(mktemp)"
+  set +e
+  if command -v timeout >/dev/null 2>&1; then
+    timeout "$timeout" bash -c 'set -e; . scripts/lib.sh; run_migrator "migrate status"' >"$log" 2>&1
+  else
+    run_migrator "migrate status" >"$log" 2>&1
+  fi
+  rc=$?
+  set -e
+  local result="unknown"
+  if [ "$rc" -eq 0 ]; then
+    result="applied"
+  elif grep -qi "pending" "$log"; then
+    result="pending"
+  else
+    result="error"
+  fi
+  rm -f "$log"
+  printf '%s' "$result"
+}
+
+# 生产启动/恢复前的 schema 兼容性门禁（R19）：
+# 数据库可能已被新版本迁移过，此时不能仅凭旧 images.env 起旧应用。
+assert_schema_compatible_with_refs() { # $1=app ref $2=migrate ref $3=超时
+  local app_ref="$1" mig_ref="$2" timeout="${3:-30}"
+  APP_IMAGE="$app_ref" MIGRATE_IMAGE="$mig_ref" export APP_IMAGE MIGRATE_IMAGE
+  log "校验 schema 与目标应用的兼容性（migrate status）"
+  local log rc
+  log="$(mktemp)"
+  set +e
+  run_migrator "migrate status" >"$log" 2>&1
+  rc=$?
+  set -e
+  if [ "$rc" -ne 0 ]; then
+    warn "schema 与目标应用不兼容（数据库已应用更新的迁移），拒绝启动旧应用。摘要："
+    sed -e 's#postgres\(ql\)\?://[^ ]*#<redacted-database-url>#g' "$log" >&2 || true
+    rm -f "$log"
+    die "数据库 schema 已领先于目标应用镜像；请前向修复或按回滚方案人工处理，禁止仅凭 images.env 启动旧应用"
+  fi
+  rm -f "$log"
+  log "schema 兼容性检查通过"
+}
+
+# 迁移历史一致性：数据库不能已应用「本地 migrations 目录里不存在」的更新迁移
+# （否则说明数据库比目标版本新，继续 migrate deploy 会留下不可回退的结构差异）
+assert_migration_history_not_ahead() {
+  local log rc
+  log="$(mktemp)"
+  set +e
+  run_migrator "migrate status" >"$log" 2>&1
+  rc=$?
+  set -e
+  if grep -qE "but (are|is) missing from the local migrations directory|applied to the database, but missing" "$log"; then
+    sed -e 's#postgres\(ql\)\?://[^ ]*#<redacted-database-url>#g' "$log" >&2 || true
+    rm -f "$log"
+    die "数据库已应用比目标版本更新的迁移，拒绝继续部署（请改用前向修复或人工评审方案）"
+  fi
+  rm -f "$log"
+  # migrate status 在有未应用迁移时返回 1 属正常（首次部署），其余错误码说明连接/权限有问题
+  if [ "$rc" -ne 0 ] && [ "$rc" -ne 1 ]; then
+    die "无法读取迁移状态（exit=$rc），拒绝在状态未知时执行迁移"
+  fi
+}
+
+# 读取 images.env 中的键值（文件不存在输出空）
+images_env_value() { # $1=key
+  [ -r "$IMAGES_ENV_FILE" ] || return 0
+  sed -n "s/^$1=//p" "$IMAGES_ENV_FILE" | head -n1
+}
+
+# 原子写入发布状态（保留 current 与 previous，均记录引用与 digest）
+write_release() { # $1=app ref $2=app digest $3=commit $4=ci_url $5=migrate ref $6=migrate digest
+  local image="$1" digest="$2" commit="$3" ci_url="$4" mig_ref="${5:-}" mig_digest="${6:-}" prev_json tmp
+  mkdir -p "$STATE_DIR"
   chmod 700 "$STATE_DIR" 2>/dev/null || true
   prev_json="$(read_release)"
   tmp="$(mktemp "$STATE_DIR/release.XXXXXX")"
-  PREV_JSON="$prev_json" python3 - "$image" "$digest" "$commit" "$ci_url" > "$tmp" <<'PY'
+  PREV_JSON="$prev_json" python3 - "$image" "$digest" "$commit" "$ci_url" "$mig_ref" "$mig_digest" > "$tmp" <<'PY'
 import datetime, json, os, sys
-image, digest, commit, ci_url = sys.argv[1:5]
+image, digest, commit, ci_url, mig_ref, mig_digest = sys.argv[1:7]
 prev = json.loads(os.environ.get("PREV_JSON") or "{}")
 current_old = prev.get("current")
 state = {
@@ -189,6 +429,8 @@ state = {
         "digest": digest,
         "commit": commit,
         "ciRunUrl": ci_url,
+        "migrateImage": mig_ref,
+        "migrateDigest": mig_digest,
         "deployedAt": datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
     },
     "previous": current_old if current_old else prev.get("previous"),
@@ -197,8 +439,8 @@ print(json.dumps(state, indent=2, ensure_ascii=False))
 PY
   mv "$tmp" "$RELEASE_FILE"
   chmod 600 "$RELEASE_FILE"
-  printf '%s %s %s %s\n' \
-    "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$image" "$digest" "$commit" >> "$HISTORY_FILE"
+  printf '%s %s %s %s %s %s\n' \
+    "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$image" "$digest" "$commit" "$mig_ref" "$mig_digest" >> "$HISTORY_FILE"
   chmod 600 "$HISTORY_FILE" 2>/dev/null || true
 }
 
@@ -210,4 +452,30 @@ data = json.loads(os.environ["RELEASE_JSON"])
 obj = data.get(slot) or {}
 print(obj.get(field, ""))
 PY
+}
+
+# 迁移执行统一入口（R14）：直接调用镜像内 Node/Prisma CLI，不依赖运行时下载 pnpm
+# 注意：MIGRATE_IMAGE 必须已在事务开始时 export，此处不再做临时设置（R12）
+run_migrator() { # $1=prisma 参数（如 "migrate deploy" / "migrate status"）
+  local -a words=()
+  [ -n "${MIGRATE_IMAGE:-}" ] || die "迁移镜像未设置（MIGRATE_IMAGE）"
+  read -r -a words <<< "${1:-migrate deploy}"
+  compose --profile tools run --rm --no-deps migrator \
+    node node_modules/prisma/build/index.js "${words[@]}"
+}
+
+# 等待 compose 服务健康（用于迁移前确认 postgres 可用）
+wait_service_healthy() { # $1=service $2=timeout
+  local svc="$1" timeout="${2:-120}" deadline cid status
+  deadline=$(( $(date +%s) + timeout ))
+  while [ "$(date +%s)" -lt "$deadline" ]; do
+    cid="$(compose ps -q "$svc" 2>/dev/null || true)"
+    if [ -n "$cid" ]; then
+      status="$(docker inspect --format '{{if .State.Health}}{{.State.Health.Status}}{{else}}{{.State.Status}}{{end}}' "$cid" 2>/dev/null || true)"
+      [ "$status" = "healthy" ] && return 0
+      [ "$status" = "running" ] && return 0
+    fi
+    sleep 2
+  done
+  die "服务 $svc 在 ${timeout}s 内未就绪"
 }
