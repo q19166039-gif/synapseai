@@ -29,6 +29,13 @@ import {
   archivePost,
 } from "../src/server/db/posts";
 import { validate, createPostInputSchema, listPostsQuerySchema } from "../src/lib/validation";
+import { hashPassword, verifyPassword } from "../src/server/auth/password";
+import {
+  createSessionRecord,
+  resolveSessionRecord,
+  revokeSessionByToken,
+} from "../src/server/auth/session-store";
+import { generateSessionToken } from "../src/server/auth/tokens";
 
 const connectionString = process.env.DATABASE_URL;
 if (!connectionString) {
@@ -197,7 +204,32 @@ async function main() {
     else bad("分类删除保护", `错误码 ${code ?? error}`);
   }
 
+  // 11) 密码哈希与会话验证（P1-04，必须在 ARM64 真实容器内）
+  try {
+    const stored = await hashPassword("Arm64-Pass-2026a");
+    const correct = await verifyPassword("Arm64-Pass-2026a", stored);
+    const wrong = await verifyPassword("wrong-password", stored);
+    if (correct && !wrong && stored.startsWith("scrypt$32768$8$1$")) {
+      ok("ARM64 scrypt 密码哈希与校验");
+    } else {
+      bad("ARM64 scrypt 密码哈希与校验", `correct=${correct} wrong=${wrong}`);
+    }
+
+    const token = generateSessionToken();
+    await createSessionRecord(user.id, token);
+    const record = await resolveSessionRecord(token);
+    if (record?.user.id === user.id) ok("ARM64 会话创建与解析");
+    else bad("ARM64 会话创建与解析", "会话未解析出用户");
+    await revokeSessionByToken(token);
+    const revoked = await resolveSessionRecord(token);
+    if (revoked === null) ok("ARM64 会话撤销后拒绝");
+    else bad("ARM64 会话撤销后拒绝", "撤销后仍可用");
+  } catch (error) {
+    bad("ARM64 认证检查异常", error);
+  }
+
   // 清理
+  await prisma.session.deleteMany({ where: { userId: user.id } });
   await prisma.postTag.deleteMany({ where: { post: { authorId: user.id } } });
   await prisma.post.deleteMany({ where: { authorId: user.id } });
   await prisma.auditLog.deleteMany({ where: { actorId: user.id } });

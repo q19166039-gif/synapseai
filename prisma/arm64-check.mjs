@@ -55,7 +55,7 @@ try {
      WHERE table_schema = 'public' AND table_type = 'BASE TABLE'`,
   );
   const names = tables.rows.map((row) => row.table_name);
-  const expected = ["users", "sessions", "posts", "categories", "tags", "post_tags", "audit_logs"];
+  const expected = ["users", "sessions", "posts", "categories", "tags", "post_tags", "audit_logs", "login_attempts"];
   const missing = expected.filter((table) => !names.includes(table));
   if (missing.length === 0) {
     pass("七张业务表", expected.join(","));

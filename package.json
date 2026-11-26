@@ -32,6 +32,8 @@
     "db:status": "prisma migrate status",
     "db:seed": "tsx prisma/seed.ts",
     "db:smoke": "tsx prisma/smoke.ts",
+    "admin:cli": "tsx scripts/admin-cli.ts",
+    "admin:build": "node scripts/build-admin-cli.mjs",
     "arm64:check:build": "node scripts/build-arm64-check.mjs",
     "audit:prod": "pnpm audit --prod --audit-level high"
   },

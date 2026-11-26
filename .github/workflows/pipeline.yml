@@ -50,11 +50,45 @@ jobs:
       - run: pnpm typecheck
       - run: pnpm test
       - run: pnpm build
+      - name: 管理员 CLI 入口与镜像复制断言（PR 阶段提前发现入口缺失）
+        run: |
+          set -euo pipefail
+          pnpm admin:build
+          test -f dist-admin/admin-cli.cjs
+          if node dist-admin/admin-cli.cjs > /tmp/admin-cli.out 2>&1; then
+            echo "无参数运行不应成功"; exit 1
+          fi
+          grep -q "用法" /tmp/admin-cli.out
+          grep -q "FROM base AS admin-bundler" Dockerfile
+          grep -q "COPY --from=admin-bundler /app/dist-admin ./dist-admin" Dockerfile
+          test -f .next/standalone/server.js
 
   e2e:
-    name: Playwright E2E
+    name: Playwright E2E（真实 PostgreSQL + 管理员登录）
     needs: quality
     runs-on: ubuntu-24.04
+    services:
+      postgres:
+        image: postgres:17-alpine@sha256:f9cf3e1f0066f0eb0c48707d864f0ac5941e9ff454a072077d97a4d278d07d73
+        env:
+          POSTGRES_USER: synapseai
+          POSTGRES_PASSWORD: e2e-root-password
+          POSTGRES_DB: synapseai_test
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U synapseai -d synapseai_test"
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 10
+    env:
+      ADMIN_DATABASE_URL: postgresql://synapseai:e2e-root-password@127.0.0.1:5432/synapseai_test
+      DATABASE_URL: postgresql://synapseai_app:e2e-app-password@127.0.0.1:5432/synapseai_test?schema=public
+      MIGRATION_DATABASE_URL: postgresql://synapseai_migrator:e2e-migrator-password@127.0.0.1:5432/synapseai_test?schema=public
+      ADMIN_CLI_DATABASE_URL: postgresql://synapseai_migrator:e2e-migrator-password@127.0.0.1:5432/synapseai_test?schema=public
+      APP_DB_PASSWORD: e2e-app-password
+      MIGRATOR_DB_PASSWORD: e2e-migrator-password
+      COOKIE_SECURE: "0"
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
       - uses: pnpm/action-setup@a7487c7e89a18df4991f7f222e4898a00d66ddda # v4.1.0
@@ -64,11 +98,43 @@ jobs:
         with:
           node-version: ${{ env.NODE_VERSION }}
           cache: pnpm
+      - name: 安装 psql 客户端
+        run: sudo apt-get update && sudo apt-get install -y postgresql-client
       - run: pnpm install --frozen-lockfile
       - run: pnpm db:generate
+      - name: 初始化数据库角色（迁移前）
+        run: |
+          set -euo pipefail
+          psql "$ADMIN_DATABASE_URL" -v ON_ERROR_STOP=1 \
+            -v app_password="$APP_DB_PASSWORD" \
+            -v migrator_password="$MIGRATOR_DB_PASSWORD" \
+            -f scripts/postgres/roles.sql
+      - name: 迁移账户执行 migrate deploy
+        run: DATABASE_URL="$MIGRATION_DATABASE_URL" pnpm db:deploy
+      - name: 迁移后补逐表授权
+        run: |
+          set -euo pipefail
+          psql "$ADMIN_DATABASE_URL" -v ON_ERROR_STOP=1 \
+            -v app_password="$APP_DB_PASSWORD" \
+            -v migrator_password="$MIGRATOR_DB_PASSWORD" \
+            -f scripts/postgres/roles.sql
+      - name: 初始化 E2E 管理员（密码仅经 600 文件传入）
+        run: |
+          set -euo pipefail
+          printf 'Admin-Test-2026x' > /tmp/e2e-admin-pass
+          chmod 600 /tmp/e2e-admin-pass
+          DATABASE_URL="$MIGRATION_DATABASE_URL" ADMIN_PASSWORD_FILE=/tmp/e2e-admin-pass \
+            pnpm admin:cli init --email admin@e2e.local
+          rm -f /tmp/e2e-admin-pass
       - run: pnpm exec playwright install --with-deps chromium
       - run: pnpm build
       - run: pnpm test:e2e
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        if: always()
+        with:
+          name: p1-04-screenshots
+          path: docs/p1-04/screenshots/
+          retention-days: 30
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         if: failure()
         with:
@@ -231,6 +297,63 @@ jobs:
           pnpm db:seed
       - name: 集成测试（真实 PostgreSQL）
         run: pnpm test:integration
+
+  auth-integration:
+    name: 认证集成测试（真实 PostgreSQL + 应用账户隔离）
+    runs-on: ubuntu-24.04
+    services:
+      postgres:
+        image: postgres:17-alpine@sha256:f9cf3e1f0066f0eb0c48707d864f0ac5941e9ff454a072077d97a4d278d07d73
+        env:
+          POSTGRES_USER: synapseai
+          POSTGRES_PASSWORD: auth-root-password
+          POSTGRES_DB: synapseai_auth_test
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U synapseai -d synapseai_auth_test"
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 10
+    env:
+      ADMIN_DATABASE_URL: postgresql://synapseai:auth-root-password@127.0.0.1:5432/synapseai_auth_test
+      DATABASE_URL: postgresql://synapseai_app:auth-app-password@127.0.0.1:5432/synapseai_auth_test?schema=public
+      MIGRATION_DATABASE_URL: postgresql://synapseai_migrator:auth-migrator-password@127.0.0.1:5432/synapseai_auth_test?schema=public
+      ADMIN_CLI_DATABASE_URL: postgresql://synapseai_migrator:auth-migrator-password@127.0.0.1:5432/synapseai_auth_test?schema=public
+      APP_DB_PASSWORD: auth-app-password
+      MIGRATOR_DB_PASSWORD: auth-migrator-password
+      INTEGRATION_TEST_DB: "1"
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+      - uses: pnpm/action-setup@a7487c7e89a18df4991f7f222e4898a00d66ddda # v4.1.0
+        with:
+          version: ${{ env.PNPM_VERSION }}
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+          cache: pnpm
+      - name: 安装 psql 客户端
+        run: sudo apt-get update && sudo apt-get install -y postgresql-client
+      - run: pnpm install --frozen-lockfile
+      - run: pnpm db:generate
+      - name: 初始化角色（迁移前）
+        run: |
+          set -euo pipefail
+          psql "$ADMIN_DATABASE_URL" -v ON_ERROR_STOP=1 \
+            -v app_password="$APP_DB_PASSWORD" \
+            -v migrator_password="$MIGRATOR_DB_PASSWORD" \
+            -f scripts/postgres/roles.sql
+      - name: 迁移账户执行 0001+0002
+        run: DATABASE_URL="$MIGRATION_DATABASE_URL" pnpm db:deploy
+      - name: 迁移后补给应用账户最小权限
+        run: |
+          set -euo pipefail
+          psql "$ADMIN_DATABASE_URL" -v ON_ERROR_STOP=1 \
+            -v app_password="$APP_DB_PASSWORD" \
+            -v migrator_password="$MIGRATOR_DB_PASSWORD" \
+            -f scripts/postgres/roles.sql
+      - name: 认证集成测试（应用账户 + 迁移账户 CLI）
+        run: pnpm exec vitest run --config vitest.integration.mts tests/integration/auth.test.ts
 
   db-roles:
     name: 数据库角色与权限分离（新建库 + 迁移账户验证）
@@ -651,6 +774,14 @@ jobs:
           grep -q "通过" /tmp/arm64-prisma.log || { echo "ARM64 Prisma 业务验证未输出统计"; exit 1; }
           grep -q "失败 0 项" /tmp/arm64-prisma.log || { echo "ARM64 Prisma 业务验证存在失败项"; exit 1; }
           grep -q "linux/arm64" /tmp/arm64-prisma.log || { echo "ARM64 Prisma 业务验证未在 linux/arm64 上运行"; exit 1; }
+      - name: ARM64 迁移镜像内执行管理员 CLI（证明 dist-admin 被打入镜像）
+        run: |
+          set -euo pipefail
+          docker run --rm --network host \
+            -e DATABASE_URL="postgresql://synapseai:arm64-test-password@127.0.0.1:5432/synapseai_test?schema=public" \
+            synapseai:arm64-migrate sh -c 'umask 077; printf %s "Arm64-Admin-2026x" > /tmp/admin-pass; node dist-admin/admin-cli.cjs init --email arm64-admin@e2e.local' \
+            | tee /tmp/arm64-admin-cli.log
+          grep -q "管理员" /tmp/arm64-admin-cli.log
       - name: ARM64 容器内数据库运行检查（连接/业务表/事务/约束）
         run: |
           set -euo pipefail
@@ -682,6 +813,7 @@ jobs:
           path: |
             /tmp/arm64-smoke.log
             /tmp/arm64-prisma.log
+            /tmp/arm64-admin-cli.log
           retention-days: 30
 
   publish:
@@ -691,7 +823,7 @@ jobs:
     if: |
       (github.event_name == 'push' && github.ref == 'refs/heads/main') ||
       (github.event_name == 'workflow_dispatch' && inputs.publish && github.ref == 'refs/heads/main')
-    needs: [quality, e2e, secret-scan, audit, caddy-validate, compose-validate, integration, db-roles, deploy-drill, restore-drill, arm64-runtime]
+    needs: [quality, e2e, secret-scan, audit, caddy-validate, compose-validate, integration, auth-integration, db-roles, deploy-drill, restore-drill, arm64-runtime]
     runs-on: ubuntu-24.04
     permissions:
       contents: read

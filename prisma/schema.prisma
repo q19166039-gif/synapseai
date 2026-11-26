@@ -43,6 +43,8 @@ model Session {
   userId       String    @map("user_id") @db.Uuid
   expires      DateTime  @db.Timestamptz(3)
   revokedAt    DateTime? @map("revoked_at") @db.Timestamptz(3)
+  // 空闲超时依据：每次解析会话时按需刷新（最小写入间隔 5 分钟）
+  lastUsedAt   DateTime  @default(now()) @map("last_used_at") @db.Timestamptz(3)
   createdAt    DateTime  @default(now()) @map("created_at") @db.Timestamptz(3)
 
   user User @relation(fields: [userId], references: [id], onDelete: Cascade)
@@ -50,6 +52,21 @@ model Session {
   @@index([userId])
   @@index([expires])
   @@map("sessions")
+}
+
+/// 登录失败限流（按账户标识的不可逆摘要计数；不依赖客户端可伪造的请求头）
+/// - keyHash = sha256(lower(email))，不保存邮箱明文
+/// - 5 次失败 / 15 分钟窗口 → 锁定 15 分钟；成功登录后清零
+model LoginAttempt {
+  id           String    @id @default(uuid()) @db.Uuid
+  keyHash      String    @unique @map("key_hash") @db.VarChar(64)
+  failureCount Int       @default(0) @map("failure_count")
+  windowStart  DateTime  @default(now()) @map("window_start") @db.Timestamptz(3)
+  blockedUntil DateTime? @map("blocked_until") @db.Timestamptz(3)
+  updatedAt    DateTime  @updatedAt @map("updated_at") @db.Timestamptz(3)
+
+  @@index([blockedUntil])
+  @@map("login_attempts")
 }
 
 /// 文章

@@ -13,6 +13,7 @@ const config = [
       "test-results/**",
       "next-env.d.ts",
       "dist-arm64/**",
+      "dist-admin/**",
       "src/generated/**",
     ],
   },
