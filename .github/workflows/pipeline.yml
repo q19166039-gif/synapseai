@@ -464,6 +464,14 @@ jobs:
             echo "安全失败：迁移失败后运行镜像被更换（旧应用被破坏）"; exit 1
           fi
           echo "OK：迁移失败未替换运行中的应用容器，未盲目回退数据库"
+      - name: 失败时打印容器状态与日志（定位用，已脱敏）
+        if: failure()
+        run: |
+          set +e
+          ARGS=(-f compose.prod.yaml --env-file .env)
+          [ -f state/images.env ] && ARGS+=(--env-file state/images.env)
+          docker compose "${ARGS[@]}" ps -a
+          docker compose "${ARGS[@]}" logs --tail=200 app caddy postgres
       - name: 收集演练证据
         if: always()
         run: |

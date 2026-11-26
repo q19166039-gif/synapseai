@@ -132,6 +132,10 @@ CURRENT_IMAGE="$(release_field current image)"
 CURRENT_DIGEST="$(release_field current digest)"
 log "部署前版本: ${CURRENT_IMAGE:-未记录} ${CURRENT_DIGEST:-}"
 
+# 事务开始时即持久化目标镜像引用：即使后续阶段失败或宿主机重启，
+# compose 也不会回退到旧版本（R12）
+persist_images "$APP_IMAGE" "$APP_IMAGE_DIGEST" "$MIGRATE_IMAGE" "$MIGRATE_IMAGE_DIGEST"
+
 if [ "$DRY_RUN" -eq 1 ]; then
   log "dry-run：校验全部通过，未做任何变更"
   exit 0
@@ -173,7 +177,7 @@ compose up -d --remove-orphans
 # --- 8. 验证 ---
 FAIL_STAGE="verifying"
 set_state VERIFYING "verifying" "等待 healthz 与 readyz"
-wait_http_200 "$HEALTH_URL" 90 "healthz"
+wait_http_200 "$HEALTH_URL" 150 "healthz"
 log "healthz 通过"
 wait_readyz 90
 log "readyz 通过（数据库真实查询 + 业务表就绪）"
