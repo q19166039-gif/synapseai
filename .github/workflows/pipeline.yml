@@ -779,6 +779,7 @@ jobs:
           set -euo pipefail
           docker run --rm --network host \
             -e DATABASE_URL="postgresql://synapseai:arm64-test-password@127.0.0.1:5432/synapseai_test?schema=public" \
+            -e ADMIN_PASSWORD_FILE=/tmp/admin-pass \
             synapseai:arm64-migrate sh -c 'umask 077; printf %s "Arm64-Admin-2026x" > /tmp/admin-pass; node dist-admin/admin-cli.cjs init --email arm64-admin@e2e.local' \
             | tee /tmp/arm64-admin-cli.log
           grep -q "管理员" /tmp/arm64-admin-cli.log
