@@ -4,7 +4,8 @@
 
 - 安全响应头：`X-Content-Type-Options`、`X-Frame-Options`、`Referrer-Policy`、`Permissions-Policy`、`Cross-Origin-Opener-Policy`。
 - 关闭 `X-Powered-By`；`/api/*` 与所有动态页面 `Cache-Control: no-store`（`src/middleware.ts`），避免中间层缓存带登录态的页面。
-- 容器：非 root 用户运行、`no-new-privileges`、`pids_limit`、caddy `cap_drop: ALL`、无 privileged、无 host 网络、不挂载宿主机敏感目录。
+- 容器：非 root 用户运行、`no-new-privileges`、`pids_limit`、无 privileged、无 host 网络、不挂载宿主机敏感目录。
+  - 例外说明：caddy 使用官方镜像（二进制带 file capability），在 `cap_drop: ALL` / `no-new-privileges` 下 execve 直接 EPERM，已改为 `cap_drop: ALL` + `cap_add: NET_BIND_SERVICE`，且只发布回环 8000（非特权端口）。
 - 就绪检查（R04）：
   - `/api/healthz` 只做进程存活，不查依赖。
   - `/api/readyz` 执行真实 `SELECT 1` **并校验业务 schema 就绪**（7 张业务表 + `_prisma_migrations` 是否存在），任一缺失返回 503，防止“库能连但表不存在”被判为部署成功。

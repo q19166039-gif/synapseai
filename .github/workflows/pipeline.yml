@@ -590,7 +590,12 @@ jobs:
           docker image inspect synapseai:arm64 --format '{{.Architecture}}'
           docker image inspect synapseai:arm64-migrate --format '{{.Architecture}}'
           docker image inspect synapseai:arm64-prisma --format '{{.Architecture}}'
-      - name: ARM64 容器内执行 Prisma Client + 业务访问层验证（R15 核心）
+      - name: ARM64 容器内执行迁移
+        run: |
+          docker run --rm --network host \
+            -e DATABASE_URL="postgresql://synapseai:arm64-test-password@127.0.0.1:5432/synapseai_test?schema=public" \
+            synapseai:arm64-migrate node node_modules/prisma/build/index.js migrate deploy
+      - name: ARM64 容器内执行 Prisma Client + 业务访问层验证（R15 核心，必须在迁移之后）
         run: |
           set -euo pipefail
           docker run --rm --network host \
@@ -600,11 +605,6 @@ jobs:
           grep -q "通过" /tmp/arm64-prisma.log || { echo "ARM64 Prisma 业务验证未输出统计"; exit 1; }
           grep -q "失败 0 项" /tmp/arm64-prisma.log || { echo "ARM64 Prisma 业务验证存在失败项"; exit 1; }
           grep -q "linux/arm64" /tmp/arm64-prisma.log || { echo "ARM64 Prisma 业务验证未在 linux/arm64 上运行"; exit 1; }
-      - name: ARM64 容器内执行迁移
-        run: |
-          docker run --rm --network host \
-            -e DATABASE_URL="postgresql://synapseai:arm64-test-password@127.0.0.1:5432/synapseai_test?schema=public" \
-            synapseai:arm64-migrate node node_modules/prisma/build/index.js migrate deploy
       - name: ARM64 容器内数据库运行检查（连接/业务表/事务/约束）
         run: |
           set -euo pipefail
