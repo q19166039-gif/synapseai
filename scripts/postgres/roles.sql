@@ -35,9 +35,13 @@ ALTER ROLE synapseai_migrator PASSWORD :'migrator_password';
 ALTER ROLE synapseai_app PASSWORD :'app_password';
 
 -- 数据库级连接权限：先收回，再按需授予
+--   迁移账户需要 CREATE on database：Prisma 迁移脚本首句为
+--   `CREATE SCHEMA IF NOT EXISTS "public"`，PostgreSQL 会在该语句上校验数据库级
+--   CREATE 权限（即使 schema 已存在），缺少该权限会导致 42501 迁移失败。
+--   应用账户只给 CONNECT，不给任何建库/建 schema 能力。
 REVOKE ALL ON DATABASE :"db" FROM synapseai_app;
 REVOKE ALL ON DATABASE :"db" FROM synapseai_migrator;
-GRANT CONNECT ON DATABASE :"db" TO synapseai_migrator;
+GRANT CONNECT, CREATE, TEMPORARY ON DATABASE :"db" TO synapseai_migrator;
 GRANT CONNECT ON DATABASE :"db" TO synapseai_app;
 
 -- schema 级权限

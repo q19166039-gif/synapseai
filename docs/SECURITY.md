@@ -7,11 +7,14 @@
 - 容器：非 root 用户运行、`no-new-privileges`、`pids_limit`、caddy `cap_drop: ALL`、无 privileged、无 host 网络、不挂载宿主机敏感目录。
 - 就绪检查（R04）：
   - `/api/healthz` 只做进程存活，不查依赖。
-  - `/api/readyz` 执行真实 `SELECT 1`（带 3s 超时），失败返回 503。
-  - 响应仅含 `status` 与 `latencyMs`，不返回连接串 / SQL / 堆栈。
+  - `/api/readyz` 执行真实 `SELECT 1` **并校验业务 schema 就绪**（7 张业务表 + `_prisma_migrations` 是否存在），任一缺失返回 503，防止“库能连但表不存在”被判为部署成功。
+  - 查询超时由驱动 + 数据库双侧生效（`statement_timeout` / `query_timeout` 5000ms），不是仅用 `Promise.race` 放弃等待。
+  - 响应仅含 `status`、`latencyMs`、`database.ok/schemaReady`，不返回连接串 / SQL / 堆栈。
   - Caddy 公网入口对 `/api/readyz` 直接 404；Caddy 只信任私有网段与回环的 `X-Forwarded-*`。
 - 日志：Caddy 使用 `console` 编码器，仅记录方法/URI/状态/耗时/客户端 IP，**不记录请求头**，因此不会落盘 Cookie 或 Authorization。若将来改为 `json` 并开启 `request>headers`，必须先加 `filter` 删除 `Cookie` / `Authorization` / `X-Api-Key`。
-- 依赖漏洞门禁（R06）：生产依赖 critical/high 未处置即 CI 失败；豁免必须写入 `security/audit-allowlist.json`（含 `reason` ≥10 字与 `expires`，过期自动失效）。开发依赖风险单独统计、不阻塞。
+- 依赖漏洞门禁（R06 / R13 fail-closed）：报告缺失、空文件、非法 JSON、结构无法识别、扫描工具非 0/1 退出 → 一律失败；生产依赖 critical/high 未处置即失败；豁免必须精确（禁止通配符）、`reason` ≥10 字、`expires` 未过期，过期自动失效。`pnpm audit` 的 exit 1（有发现）与网络/registry 故障（其他非零码）分开处理。
+- FAQ：`pnpm audit --prod --json` 与全部依赖分别收集退出码写入状态文件，由 `scripts/audit-gate.mjs` 统一判定，避免“报告生成失败仍被判通过”。
+- ShellCheck 是强制门禁（`-S warning -x`，不再用 `|| true` 掩盖），部署链路脚本必须无 warning 才允许发布镜像。
 - 供应链：所有第三方 Actions 固定到完整 commit SHA；gitleaks 二进制下载后按固定 SHA256 校验（`9991e0b2…`）。
 - 敏感文件：`.env` / token 600，仓库 `.gitignore` 覆盖 `.env*`、`src/generated/`、`state/`、`backups/`。
 
@@ -19,7 +22,12 @@
 
 - GHCR 拉取：计划只使用具备 `read:packages` 的最小权限 classic PAT；不使用 Deploy Key 作为 GHCR 凭据。
 - 部署脚本读取 GitHub token：`GH_TOKEN` 环境变量或 `~/.config/synapseai/gh-token`（600），只需仓库读权限。
-- 数据库账户分离（P1-03 起）：迁移账户具备 DDL 权限，应用运行账户仅业务表读写；应用容器不注入迁移账户连接串。
+- 数据库账户分离（P1-03 / R08 起）：
+  - 应用账户只按表授权 DML；`audit_logs` 仅 `SELECT/INSERT`（不可 UPDATE/DELETE/TRUNCATE），`_prisma_migrations` 无任何权限，无 DDL
+  - 取消 `ALTER DEFAULT PRIVILEGES`：新增表不会自动获得应用权限
+  - 迁移账户仅用于一次性 `migrator` 容器；应用容器只注入应用账户连接串
+  - 就绪检查与 Prisma 错误信息都不回显连接串
+- 口令传递：`db-bootstrap-roles.sh` 通过 600 临时 SQL + stdin 传入口令，不出现在进程参数、日志或 shell trace；部署演练要求状态文件 600。
 - `ubuntu` 用户暂时保留 docker 组权限（等价 root），本轮不做 rootless Docker 迁移。
 
 ## 待办（后续阶段）

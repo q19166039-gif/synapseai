@@ -52,23 +52,39 @@ tags  ──1:N── post_tags       (RESTRICT：被引用标签不能删除)
 - 禁止：正式环境 `migrate reset` / `db push --force` / 删除数据卷
 - 部署前必须备份；`rollback.sh` 在 schema 不兼容时拒绝回滚
 
-## 角色与权限
+## 角色与权限（R08 收敛版）
 
 | 账户 | 权限 | 使用位置 |
 |---|---|---|
 | `synapseai`（超级用户） | 初始化数据库、执行 `roles.sql` | 仅运维一次性操作 |
-| `synapseai_migrator` | `CREATE` on schema public、DDL | 仅 `migrator` 镜像执行迁移 |
-| `synapseai_app` | 仅 `SELECT/INSERT/UPDATE/DELETE` 业务表 | 应用容器 `DATABASE_URL` |
+| `synapseai_migrator` | `CONNECT/CREATE/TEMPORARY` on database、`USAGE/CREATE` on schema public、DDL | 仅 `migrator` 镜像执行迁移 |
+| `synapseai_app` | 逐表 `SELECT/INSERT/UPDATE/DELETE`（users/sessions/posts/categories/tags/post_tags）；`audit_logs` 仅 `SELECT/INSERT`；`_prisma_migrations` 无任何权限 | 应用容器 `DATABASE_URL` |
 
-初始化：`./scripts/db-bootstrap-roles.sh`（幂等）。`public` schema 的 `CREATE` 已从 `PUBLIC` 收回；`roles.sql` 末尾会输出两个角色用于核对。
+要点：
 
-## 访问层
+- 先 `REVOKE ALL ON ALL TABLES/SEQUENCES/FUNCTIONS IN SCHEMA public`，再逐表 `GRANT`（PG 权限可叠加，不先收权等于没改）
+- `audit_logs` 显式 `REVOKE UPDATE, DELETE, TRUNCATE`：审计只能追加
+- `_prisma_migrations` 显式 `REVOKE ALL`：应用账户不能篡改迁移记录
+- 取消 `ALTER DEFAULT PRIVILEGES`：未来新建表不会自动获得应用权限（新增业务表必须显式授权，fail-closed）
+- migrator 需要 `CREATE on database`：Prisma 迁移首句 `CREATE SCHEMA IF NOT EXISTS "public"` 会校验数据库级 CREATE 权限（经验证 42501）
+- 初始化：`./scripts/db-bootstrap-roles.sh`（幂等，可重复执行；迁移前建角色，迁移后补逐表授权）
+- 口令传递：`db-bootstrap-roles.sh` 把 `\set` 与 SQL 写入 600 临时文件后经 stdin 送入容器内 psql，口令不出现在宿主机进程参数/日志/trace
 
-- `src/server/db/client.ts`：Prisma 单例 + `PrismaPg` adapter，懒初始化
-- `src/server/db/posts.ts`：分页查询、事务写入（文章 + 标签关联）
+CI 验证（`db-roles` job）：新建库 → 超级用户初始化角色 → migrator `migrate deploy` → app 真实 Prisma CRUD → 校验表所有者、审计只追加、迁移表无权限、无 DDL、重复迁移幂等、migrator 可 `ALTER` 既有表。
+
+## 访问层（R16 公开/后台分离）
+
+- `src/server/db/client.ts`：Prisma 单例 + `PrismaPg` adapter，懒初始化；连接带 `statement_timeout`/`query_timeout`（5000ms，服务端与驱动双侧超时）
+- `src/server/db/posts.ts`：
+  - `getPublicPostBySlug`：只查 `PUBLISHED` 且已到发布时间，字段仅 `author.name`（不返回 email/role）
+  - `getAdminPostBySlug`：后台用，返回作者 `id/name/email/role`
+  - 没有 `includeDrafts` 这类可由公开请求控制的开关
+  - `publishPost` 状态机：`DRAFT→PUBLISHED` 写 `publishedAt`；`PUBLISHED` 重复发布幂等（不重置时间）；`ARCHIVED→PUBLISHED` 保留首发时间；其他状态抛 `PostTransitionError`
+  - `archivePost` 只允许 `PUBLISHED→ARCHIVED`
+  - 分页排序 `isPinned DESC, publishedAt DESC, id ASC`（唯一字段兜底），count 与 findMany 在同一 `RepeatableRead` 事务内
+- `src/server/db/health.ts`：`SELECT 1` + `information_schema` 统计（7 张业务表是否齐全、`_prisma_migrations` 是否存在），`schemaReady` 为假时 readyz 返回 503
 - `src/server/db/errors.ts`：Prisma 错误码 → 稳定语义错误，不透出 SQL
 - `src/lib/validation.ts`：zod 输入校验（slug、分页、状态、UUID）
-- 页面组件不直接调用 Prisma；所有查询在 `src/server/db/*` 内完成
 
 ## 索引
 
@@ -76,6 +92,7 @@ tags  ──1:N── post_tags       (RESTRICT：被引用标签不能删除)
 
 ## 测试
 
-- 集成测试：`tests/integration/db.test.ts`（真实 PostgreSQL，覆盖迁移、约束、事务、分页、持久化、错误凭据 readyz）
-- ARM64 运行检查：`prisma/arm64-check.mjs`（纯 JS + pg，无平台相关二进制，在真实 arm64 容器内执行）
+- 集成测试：`tests/integration/db.test.ts`（真实 PostgreSQL，覆盖迁移、约束、事务、分页、持久化、公开/后台分离、发布状态机、错误凭据 readyz）
+- 权限验证：`prisma/roles-check.ts`（应用账户真实 Prisma CRUD + 审计不可改删 + 迁移表无权限 + 无 DDL）
+- ARM64 运行检查：`prisma/arm64-check.mjs`（pg 驱动层）+ `prisma/arm64-prisma-check.ts`（Prisma Client + 业务访问层，构建期 esbuild 打包为纯 JS，在真实 arm64 容器执行；tsx 无法在 arm64 容器运行）
 - 备份恢复演练：`scripts/db-restore-drill.sh`（独立库，禁止碰正式库）

@@ -76,7 +76,11 @@ fi
 set_state PENDING "validate" "开始校验镜像与门禁"
 FAIL_STAGE="validate"
 # 任意阶段失败（含 die 的显式 exit）都落一条 FAILED 状态，记录失败阶段
-trap 'rc=$?; if [ "$rc" -ne 0 ]; then set_state FAILED "${FAIL_STAGE:-unknown}" "部署失败（exit=$rc）"; fi' EXIT
+on_exit() {
+  local rc=$?
+  if [ "$rc" -ne 0 ]; then set_state FAILED "${FAIL_STAGE:-unknown}" "部署失败（exit=$rc）"; fi
+}
+trap on_exit EXIT
 
 # --- 1. 拉取并校验镜像来源 ---
 APP_COMMIT="$(pull_and_verify_source "$IMAGE_REF" "应用")"

@@ -52,7 +52,11 @@ assert_test_mode_allowed
 require_cmd docker curl python3 flock
 acquire_lock
 FAIL_STAGE="validate"
-trap 'rc=$?; if [ "$rc" -ne 0 ]; then set_state FAILED "${FAIL_STAGE:-unknown}" "回滚失败（exit=$rc）"; fi' EXIT
+on_exit() {
+  local rc=$?
+  if [ "$rc" -ne 0 ]; then set_state FAILED "${FAIL_STAGE:-unknown}" "回滚失败（exit=$rc）"; fi
+}
+trap on_exit EXIT
 
 # --- 目标版本（应用 + 迁移必须成对）---
 if [ -z "$IMAGE_REF" ]; then

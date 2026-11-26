@@ -21,7 +21,7 @@
 | `/home/ubuntu/synapseai` | Git 仓库镜像（只读拉取，不在此构建） |
 | `/opt/synapseai` | 部署清单根目录：`compose.prod.yaml`、`Caddyfile`、`.env`（600） |
 | `/opt/synapseai/scripts` | `lib.sh` / `deploy.sh` / `rollback.sh` / `backup.sh` / `restore.sh` |
-| `/opt/synapseai/state` | `release.json`（current/previous）与 `deploy-history.log`（600） |
+| `/opt/synapseai/state` | `release.json`（current/previous）、`deploy-state.json`（状态机）、`images.env`（当前镜像引用，600）、`deploy-history.log`（600） |
 | `/opt/synapseai/backups` | 备份产物 |
 | `/opt/synapseai/data` | postgres、caddy 持久化数据 |
 
@@ -36,13 +36,19 @@
 
 `deploy.sh` 的硬性检查（任一不满足即退出，不允许“先上线再说”）：
 
-1. 镜像引用必须是本仓库的 `@sha256:…` 或 `:<40 位 commit SHA>`；`latest`、`main` 等一律拒绝
-2. 拉取后读取镜像标签 `org.opencontainers.image.source` 与 `org.opencontainers.image.revision`，确认镜像确实由目标 commit 构建
-3. 通过 GitHub API 校验该 commit 在 `main` 上存在 `conclusion=success` 的 `pipeline` 运行（同 commit、同一次运行，不复用其他 commit 的结果）
-4. 部署锁 `/var/lock/synapseai-deploy.lock`（`flock`）防并发
-5. 迁移前强制 `scripts/backup.sh`；迁移以一次性镜像执行，与应用启动分离
-6. 部署后等待 `healthz`，再在容器内探测 `readyz`（真实 `SELECT 1`），最后校验容器实际镜像 ID 与目标一致
-7. 原子写入 `state/release.json`（current / previous）并追加 `deploy-history.log`
+1. **应用镜像与迁移镜像分别校验引用形态**：应用镜像禁止带 `-migrate` 标签；迁移镜像必须是 `-migrate` 或独立 digest（R10）
+2. 生产优先完整 digest；出现 `release-manifest.json` 时交叉校验 `appDigest` / `migrateDigest` / `commit` 三者对应（R10）
+3. 拉取后读取镜像标签 `org.opencontainers.image.source` 与 `org.opencontainers.image.revision`，确认镜像确实由目标 commit 构建，且应用与迁移镜像 commit 相同
+4. 通过 GitHub API 校验该 commit 在 `main` 上存在 `conclusion=success` 的 `pipeline` 运行（同 commit、同一次运行）
+5. 部署锁 `/var/lock/synapseai-deploy.lock`（`flock`）防并发
+6. `APP_IMAGE` / `MIGRATE_IMAGE` 在**整个事务内**固定并 `export`，最终写入 `state/images.env`；后续 compose 命令与重启都读这份文件，不会回到旧版本（R12）
+7. 生产必须显式配置 `MIGRATION_DATABASE_URL`（迁移账户），**禁止回退到应用账户连接串**（R11）
+8. 迁移前强制 `scripts/backup.sh`；**生产环境 `--skip-backup` 直接拒绝**（R14）
+9. 角色初始化：`compose up -d postgres` → `db-bootstrap-roles.sh`（建角色/schema 权限）→ `migrate deploy` → 再次 `db-bootstrap-roles.sh` 补逐表授权（脚本幂等）
+10. 迁移以一次性镜像执行（`prisma migrate deploy` 直连 Node CLI，不运行时下载 pnpm），与应用启动分离
+11. 状态机 `PENDING → MIGRATING → STARTING → VERIFYING → SUCCESS/FAILED`，每次转换写入 `state/deploy-state.json` 与历史；失败记录失败阶段与实际运行版本（R14）
+12. 部署后等待 `healthz`，再在容器内探测 `readyz`（真实查询 + **业务表/schema 就绪**），最后校验容器实际镜像 ID 与目标一致
+13. 迁移已成功但应用启动/验证失败时，**不盲目回退数据库**，状态置 `FAILED` 等人工判断（R14）
 
 ## 回滚流程
 
@@ -50,16 +56,23 @@
 ./scripts/rollback.sh --migrate-image ghcr.io/q19166039-gif/synapseai@sha256:<上一版本 migrate digest>
 ```
 
-- 省略镜像引用时回滚到 `state/release.json` 的 `previous`
+- 省略镜像引用时回滚到 `state/release.json` 的 `previous`（应用镜像与迁移镜像成对取用）
+- 回滚与部署使用**同一套镜像门禁**：引用形态校验、digest 校验、CI 状态校验、部署锁
 - 回滚前用**目标版本**的迁移镜像执行 `prisma migrate status`；若数据库已应用到比目标更新的迁移（结构不兼容），直接拒绝回滚
-- 回滚只切换运行镜像：不执行 `migrate reset`、不 `pg_restore`、不删除数据卷
-- 回滚后同样要求 healthz + readyz + 运行镜像 digest 校验，不接受“旧容器 HTTP 200 即成功”
+- 回滚只切换运行镜像：不执行 `migrate reset`、不 `pg_restore`、不删除数据卷；**不允许“顺便回退数据库”**
+- 回滚后同样要求 healthz + readyz + 运行镜像 digest 校验，并把回滚目标写入 `state/release.json`（current）与 `images.env`
+- 失败时状态机记录 `FAILED` 与失败阶段（`verifying-schema` / `starting` / `verifying`）
 
 ## CI → 镜像发布门禁（R01）
 
 `.github/workflows/pipeline.yml` 是唯一流水线：
 
-- `quality` / `e2e` / `secret-scan` / `audit` / `caddy-validate` / `compose-validate` 全部为必需检查
+- `quality` / `e2e` / `secret-scan` / `audit` / `caddy-validate` / `compose-validate` / `integration` / `db-roles` / `deploy-drill` / `restore-drill` / `arm64-runtime` 全部为必需检查
+- `audit` 采用 fail-closed 门禁：报告缺失/空/非法 JSON、扫描工具异常退出、未处置的生产 high/critical、过期或通配符豁免 → 一律失败
+- `compose-validate` 的 ShellCheck 是强制门禁（无 `|| true`），并断言“缺少 `MIGRATION_DATABASE_URL` 时 compose 必须渲染失败”
+- `db-roles` 使用新建库 + 真实迁移账户：migrator 执行 `migrate deploy`，app 用真实 Prisma CRUD，验证表所有权、审计表只追加、迁移表无权限、无 DDL、重复迁移幂等
+- `deploy-drill` 在隔离环境（临时 PostgreSQL + 本地镜像）实跑 `deploy.sh` / `rollback.sh`：首次部署、重复部署幂等、错误镜像引用拒绝、迁移失败拒绝上线且不破坏运行版本
+- `arm64-runtime` 在真实 `linux/arm64` 容器内运行 `prisma/arm64-check.mjs`（pg 驱动层）**与** `prisma/arm64-prisma-check.ts`（构建期打包的 Prisma 业务层：建文章+标签、公开查询、草稿隔离、唯一约束、事务提交/回滚、分类删除保护、发布状态机）
 - `publish` 通过 `needs` 依赖上述全部 job，只在 `push` 到 `main` 或手动运行且勾选发布时执行；检查失败时 `publish` 必然被跳过
 - 只有 `publish` job 拥有 `packages: write`
 - 发布记录写入 job summary 并上传 `release-manifest.json`：commit SHA、app digest、本次 CI 运行地址
