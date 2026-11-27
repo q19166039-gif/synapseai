@@ -502,11 +502,19 @@ describe("管理员 CLI", () => {
       expect(noMigrator.status).not.toBe(0);
       expect(noMigrator.stderr).toContain("MIGRATION_DATABASE_URL");
 
+      const productionMigrator = run("reset", { NODE_ENV: "production", MIGRATION_DATABASE_URL: CLI_DB_URL });
+      expect(productionMigrator.status, productionMigrator.stderr).toBe(0);
+
       const appAccount = run("reset", { DATABASE_URL: RAW_URL, MIGRATION_DATABASE_URL: RAW_URL });
       const appIdentity = new Client({ connectionString: RAW_URL });
       await appIdentity.connect();
       const who = await appIdentity.query<{ current_user: string }>("select current_user");
       await appIdentity.end();
+      if (who.rows[0]?.current_user !== "synapseai_migrator") {
+        const wrongRole = run("reset", { NODE_ENV: "production", MIGRATION_DATABASE_URL: RAW_URL });
+        expect(wrongRole.status).not.toBe(0);
+        expect(wrongRole.stderr).toContain("生产模式必须使用 synapseai_migrator");
+      }
       if (who.rows[0]?.current_user === "synapseai_app") {
         expect(appAccount.status).not.toBe(0);
         expect(appAccount.stderr).toContain("拒绝使用应用账户");

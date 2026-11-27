@@ -9,6 +9,7 @@ import {
   validatePasswordPolicy,
   verifyPassword,
 } from "@/server/auth/password";
+import { hashPasswordBounded } from "@/server/auth/hash-budget";
 import { safeAdminNext } from "@/server/auth/redirect";
 import {
   MAX_HASH_CONCURRENCY,
@@ -54,6 +55,20 @@ describe("密码哈希策略（A05）", () => {
     expect(validatePasswordPolicy("short1")).not.toBeNull();
     expect(validatePasswordPolicy("allletterslong")).not.toBeNull();
     expect(validatePasswordPolicy("Good-Pass-2026")).toBeNull();
+  });
+
+  it("改密新哈希与登录共用 2 个槽位；槽位耗尽立即失败，不排队", async () => {
+    const releases = [tryAcquireHashSlot(), tryAcquireHashSlot()];
+    expect(releases.every(Boolean)).toBe(true);
+    try {
+      expect(activeHashCount()).toBe(MAX_HASH_CONCURRENCY);
+      await expect(hashPasswordBounded("Budgeted-Pass-2026")).resolves.toBeNull();
+    } finally {
+      for (const release of releases) release?.();
+    }
+    expect(activeHashCount()).toBe(0);
+    const hash = await hashPasswordBounded("Budgeted-Pass-2026");
+    expect(hash?.startsWith("scrypt$32768$8$3$")).toBe(true);
   });
 });
 

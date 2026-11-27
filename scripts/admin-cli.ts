@@ -219,7 +219,11 @@ async function main(): Promise<void> {
 
   try {
     const who = await client.query<{ current_user: string }>("select current_user");
-    if (who.rows[0]?.current_user === "synapseai_app") {
+    const currentUser = who.rows[0]?.current_user;
+    if (process.env.NODE_ENV === "production" && currentUser !== "synapseai_migrator") {
+      fail("生产模式必须使用 synapseai_migrator 账户执行管理员命令；拒绝其他账户（含超级用户）");
+    }
+    if (currentUser === "synapseai_app") {
       fail("拒绝使用应用账户执行管理员命令；请使用 synapseai_migrator 连接串");
     }
     if (command === "init") await runInit(client, email, passwordHash);

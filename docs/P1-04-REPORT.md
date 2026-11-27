@@ -21,28 +21,28 @@
 | A02 | 控制进入哈希的并发；全局与可信来源预算；不排队 | `LOGIN_GLOBAL_MAX=40/分钟`、可信来源 `10/分钟`、scrypt 同时最多 2 个；无槽位立即拒绝；数据库异常 fail-closed；只有 `TRUST_PROXY_HEADERS=1` 且 Caddy 共享密钥匹配才信任 `CF-Connecting-IP` | 全局 40 次后拒绝、61 秒后恢复；伪造 XFF/CF 头无效；密钥匹配才取来源 IP |
 | A03 | 改密、撤销旧会话、审计同一事务；当前浏览器新会话事务后才下发 Cookie | 新增 `password-change.ts`：用户行 `FOR UPDATE`，复核账户状态、密码版本、当前会话，事务内更新密码/撤销全部会话/建当前会话/写审计；提交后由 Action 下发 Cookie。CLI init/reset 也全部事务化 | 故障注入后密码、会话、审计全部回滚；改密成功旧会话全失效；CLI 重置故障回滚 |
 | A04 | 旧密码并发登录不得在重置后建有效会话 | `createSessionIfPasswordCurrent` 在用户行锁内再次确认密码版本/状态后才插入会话；与 CLI reset、改密串行化 | 登录与重置并发测试：旧密码验证通过但重置完成后不生成会话 |
-| A05 | 评估 `N=32768,r=8,p=3`，DUMMY 同成本，严格参数/编码，更新文档和仪表盘 | `password.ts` 固定 p=3；只接受 `N/r/p=32768/8/3`、salt 22 字符、hash 43 字符规范 base64url；p=1、畸形/超长编码拒绝；DUMMY 同参数；后台展示 p=3 | 单元测试 p=3 往返、p=1 拒绝、畸形编码拒绝；本机 p=3 约 262–282 ms/次；ARM64 由 CI `arm64-runtime` 实测 |
+| A05 | 评估 `N=32768,r=8,p=3`，DUMMY 同成本，严格参数/编码，更新文档和仪表盘 | `password.ts` 固定 p=3；只接受 `N/r/p=32768/8/3`、salt 22 字符、hash 43 字符规范 base64url；p=1、畸形/超长编码拒绝；DUMMY 同参数；后台展示 p=3；**改密新密码哈希也通过 `hashPasswordBounded` 占用同一组 2 个槽位** | 单元测试 p=3 往返、p=1 拒绝、畸形编码拒绝、槽位耗尽立即失败；本机 p=3 约 262–282 ms/次；ARM64 由 CI `arm64-runtime` 实测 |
 | A06 | 生产强制 Secure；测试隔离；`__Host-`、无 Domain、Path=/ | `auth-cookies.ts`：生产强制 Secure（`COOKIE_SECURE=0` 也不关闭），`__Host-synapseai_session` / `__Host-synapseai_csrf`，`Path=/`、HttpOnly、SameSite=lax；仅 `SYNAPSE_TEST_MODE=1 && COOKIE_SECURE=0` 使用 `synapseai_test_*` | 单测；生产构建实际响应头 `Set-Cookie: __Host-synapseai_csrf=...; Path=/; ...; Secure; HttpOnly; SameSite=lax` |
 | A09 | CSRF 格式、字节长度恒定比较、畸形 Unicode 拒绝、完整 Origin、转发头一致、缺失来源明确拒绝、登录后轮换 | `csrf.ts` 只接受 64 位小写 hex，`Buffer` 实际 32 字节 + `timingSafeEqual`；Origin 必须是完整协议+主机，生产必须显式 `APP_ORIGIN=https`；核对 `X-Forwarded-Host/Proto`；**缺少 Origin 一律 403，不依赖 Sec-Fetch-Site 放行**；登录/改密/撤销其他设备后轮换，退出清除 | 单测畸形 Unicode/大写/63 位、缺少 Origin、跨站/畸形 Origin；E2E CSRF 篡改、登录后轮换；Caddy 覆盖转发头并注入密钥 |
 | A10 | 跳转仅规范化 `/admin` 或子路径 | `safeAdminNext` 拒绝 `//`、反斜杠、`..`、`%2f/%5c/%2e/%00`、绝对 URL、fragment、控制字符；非法统一回 `/admin` | 单测 10 组；E2E 5 种恶意 `next` |
 | A07 | 合并/采样重复拒绝审计，随机邮箱不能无限写审计 | `audit-sampler.ts`：同 action+key 15 分钟只写一次；全进程认证失败类 25 条/分钟上限；只控制写入，不删审计 | 单测 25/26 条边界；同 key 去重 |
 | A08 | 限流/会话有界低频清理，不删有效会话和活跃锁定 | `maintenance.ts`：登录记录每 10 分钟、会话每 60 分钟；单批 200/500；只删已解除且窗口超 7 天的限流记录、撤销超 7 天/过期会话；活跃锁定和有效会话保留 | 集成测试验证活跃锁定/有效会话保留，过期/撤销清理 |
 | A11 | CLI 不标未验证邮箱；init/reset 事务；重置撤销会话、清锁定 | `admin-cli.ts` 插入 `email_verified=null`；init/reset 全事务；reset 对目标 `FOR UPDATE`、撤销会话、删除该邮箱限流记录、写审计；失败整体回滚 | 集成测试：`emailVerified=null`；故障注入回滚；reset 后会话 0、锁定 0、审计存在 |
-| A12 | 生产必须显式迁移账户；密码文件类型/权限/大小；错误脱敏；禁止明文密码 | 生产缺 `MIGRATION_DATABASE_URL` 直接失败，不回退 `DATABASE_URL`；拒绝 `synapseai_app`；密码仅 TTY 隐藏输入或 `ADMIN_PASSWORD_FILE`（普通文件、600、1–4096 字节、属主当前用户）；拒绝 `--password`；非受控异常只输出“执行失败（详细信息已隐藏）” | 集成测试覆盖生产连接串、应用账户拒绝、宽权限文件、明文参数；代码路径无原始 SQL/连接串输出 |
+| A12 | 生产必须显式迁移账户；密码文件类型/权限/大小；错误脱敏；禁止明文密码 | 生产缺 `MIGRATION_DATABASE_URL` 直接失败，不回退 `DATABASE_URL`；**生产连接后强制 `current_user = synapseai_migrator`，拒绝应用账户、超级用户及其他角色**；密码仅 TTY 隐藏输入或 `ADMIN_PASSWORD_FILE`（普通文件、600、1–4096 字节、属主当前用户）；拒绝 `--password`；非受控异常只输出“执行失败（详细信息已隐藏）” | 集成测试覆盖生产连接串、生产 migrator 接受、错误角色拒绝、应用账户拒绝、宽权限文件、明文参数；代码路径无原始 SQL/连接串输出 |
 
 ## 3. 关键实现说明
 
 ### 3.1 限流与资源保护
 
 - 单账户：5 次失败 / 15 分钟窗口，锁定 15 分钟；成功后清零。
-- 全局：40 次登录请求 / 分钟；可信来源：10 次 / 分钟。全局与来源预算在进入 scrypt 前扣减，超出直接 429，不建立队列。
+- 全局：40 次登录请求 / 分钟；可信来源：10 次 / 分钟。全局与来源预算在进入 scrypt 前扣减，超出后 Server Action 返回统一业务错误文案（HTTP 200 + `{ error }`，不额外透传 429），不建立队列。
 - scrypt 并发槽位 2 个；拿不到槽位立即拒绝。按大阪 2 vCPU、单次约 32 MiB 计算，峰值约 64 MiB，不会因并发登录打满内存。
 - 来源 IP 只在 `TRUST_PROXY_HEADERS=1` 且 `X-SynapseAI-Proxy-Secret` 与 `SYNAPSE_PROXY_SECRET` 匹配时读取 `CF-Connecting-IP`；客户端自带的 XFF/CF 头不参与。
 - 限流 SQL 异常直接拒绝登录，不退化为“无限制”。
 
 ### 3.2 密码与会话事务
 
-- 改密事务：锁定用户行 → 账户仍 ACTIVE/ADMIN → `password_hash` 仍等于 `expectedPasswordHash` → 当前会话仍有效 → 更新密码 → 撤销全部会话 → 建当前浏览器新会话 → 写审计 → 提交；提交后才 `Set-Cookie`。
+- 改密事务：锁定用户行 → 账户仍 ACTIVE/ADMIN → `password_hash` 仍等于 `expectedPasswordHash` → 当前会话仍有效 → 更新密码 → 撤销全部会话 → 建当前浏览器新会话 → 写审计 → 提交；提交后才 `Set-Cookie`。新密码哈希同样受 2 个 scrypt 槽位约束。
 - 登录：先验证密码，再在用户行锁内确认密码版本/状态，条件插入会话；CLI reset 与改密在同一把用户行锁上串行化。
 - “退出其他设备”同样使用事务 + 行锁，撤销其他会话并写审计。
 - 故障注入只在测试钩子启用；抛错后整个事务回滚，不留下“密码已改、旧会话仍有效”。
@@ -63,7 +63,7 @@
 
 ### 3.5 CLI 与部署边界
 
-- 生产 CLI 必须显式 `MIGRATION_DATABASE_URL`，拒绝 `synapseai_app`；非生产才允许回退 `DATABASE_URL`。
+- 生产 CLI 必须显式 `MIGRATION_DATABASE_URL`，连接后强制 `current_user = synapseai_migrator`；非 migrator（含 `synapseai_app`、超级用户）直接拒绝；非生产才允许回退 `DATABASE_URL`。
 - 密码文件必须是普通文件（拒绝符号链接/设备）、600、1–4096 字节、属主当前用户；拒绝 `--password`。
 - 所有非受控异常统一脱敏，保留受控业务错误。
 - `compose.prod.yaml` 强制 `COOKIE_SECURE=1`、`APP_ORIGIN`、`TRUST_PROXY_HEADERS=1`、`SYNAPSE_PROXY_SECRET`；Caddy 注入同 secret 并覆盖 `X-Forwarded-Proto/Host`。
@@ -77,7 +77,7 @@
 |---|---|
 | `pnpm typecheck` | 通过 |
 | `pnpm lint` | 通过（含新增测试文件） |
-| `pnpm test` | 7 个文件、55 项通过；`auth-hardening.test.ts` 22 项、`csrf-origin.test.ts` 3 项 |
+| `pnpm test` | 7 个文件、56 项通过；`auth-hardening.test.ts` 23 项、`csrf-origin.test.ts` 3 项 |
 | `pnpm exec vitest ... tests/integration/auth.test.ts` | 21 项通过（应用账户 + 迁移账户 CLI） |
 | 全量 `pnpm test:integration`（超级用户 URL） | 43 项中 42 项通过；唯一失败为 `readyz` 错误密码用例——本机 PostgreSQL 为 `trust`，错误口令仍返回 200，CI 使用 `scram` 覆盖，非代码回归 |
 | `pnpm exec playwright test e2e/auth.spec.ts` | 16 项通过（17.0s），截图显示 p=3、1 用户/0 内容 |
@@ -122,6 +122,9 @@ ARM64 实测（CI `arm64-runtime`，真实 `linux/arm64` 容器，QEMU）：hash
 完整 CI 运行地址：**见 PR #12 描述的最终 head 运行链接**（不在报告内写死短期链接）。
 
 ## 6. 上线前待办与剩余风险
+
+完整操作手册（含用户亲自执行清单、Token/GHCR/Actions 凭据、迁移检查、管理员初始化、验收命令）：
+[`docs/P1-04-PRODUCTION-RUNBOOK.md`](P1-04-PRODUCTION-RUNBOOK.md)。
 
 必须先完成（阻塞开放后台，不阻塞复审）：
 

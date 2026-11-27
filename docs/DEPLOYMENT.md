@@ -1,5 +1,8 @@
 # 部署说明
 
+P1-04 认证上线的凭据轮换、迁移检查、管理员初始化与验收清单见
+[`docs/P1-04-PRODUCTION-RUNBOOK.md`](P1-04-PRODUCTION-RUNBOOK.md)。
+
 ## 编排文件分工（R03）
 
 | 文件 | 用途 | 是否允许本地 build | 镜像标签 |

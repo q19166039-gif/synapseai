@@ -19,7 +19,8 @@ import {
   resolveTrustedClientKey,
   tryAcquireHashSlot,
 } from "./rate-limit";
-import { hashPassword, validatePasswordPolicy, verifyPassword } from "./password";
+import { validatePasswordPolicy, verifyPassword } from "./password";
+import { hashPasswordBounded } from "./hash-budget";
 import { changePasswordAndRotateSession } from "./password-change";
 import { safeAdminNext } from "./redirect";
 import {
@@ -230,7 +231,9 @@ export async function changePasswordAction(
     if (!currentOk) return { error: "当前密码不正确" };
     if (current === nextPassword) return { error: "新密码不能与当前密码相同" };
 
-    const newPasswordHash = await hashPassword(nextPassword);
+    // 新密码哈希同样受 Web 端 2 个 scrypt 槽位约束；拿不到槽位立即返回繁忙，不排队。
+    const newPasswordHash = await hashPasswordBounded(nextPassword);
+    if (!newPasswordHash) return { error: "服务繁忙，请稍后再试" };
     const result = await changePasswordAndRotateSession({
       userId: session.user.id,
       sessionId: session.id,
