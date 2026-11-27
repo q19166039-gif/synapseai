@@ -242,3 +242,47 @@ test("K02 恶意 Mermaid 在真实浏览器完成后仍无脚本/事件/外部�
   await expect(renderable.locator('a[href^="javascript:"], a[href^="data:"]')).toHaveCount(0);
   await expect(renderable.locator("[onerror], [onclick], [onload]")).toHaveCount(0);
  });
+
+test("K02 时序/状态/ER/类图在深浅色下均保留标签且无外来结构", async ({ page }) => {
+  await page.setViewportSize({ width: 1440, height: 1000 });
+
+  async function assertTypes() {
+    const canvases = page.locator(".article-body .mermaid-canvas");
+    await expect(canvases).toHaveCount(4);
+    await page.waitForFunction(
+      () =>
+        document.querySelectorAll(".article-body .mermaid-canvas svg").length === 4 &&
+        [...document.querySelectorAll(".article-body .mermaid-canvas")].every((el) => el.getAttribute("aria-busy") === "false"),
+      null,
+      { timeout: 30_000 },
+    );
+    const stats = await canvases.evaluateAll((nodes) =>
+      nodes.map((node) => {
+        const svg = node.querySelector("svg");
+        return {
+          text: svg?.querySelectorAll("text").length ?? 0,
+          foreign: svg?.querySelectorAll("foreignObject").length ?? 0,
+          script: svg?.querySelectorAll("script, foreignObject, iframe").length ?? 0,
+        };
+      }),
+    );
+    expect(stats).toHaveLength(4);
+    for (const item of stats) {
+      expect(item.text).toBeGreaterThan(0);
+      expect(item.foreign).toBe(0);
+      expect(item.script).toBe(0);
+    }
+  }
+
+  const res = await page.goto("/posts/e2e-mermaid-types");
+  expect(res?.status()).toBe(200);
+  await expect(page.getByRole("heading", { level: 1 })).toContainText("Mermaid 类型兼容");
+  await assertTypes();
+  await expect(page.locator(".article-body")).toContainText("请求 Markdown");
+  await expect(page.locator(".article-body")).toContainText("审核通过");
+
+  await page.emulateMedia({ colorScheme: "dark" });
+  await page.reload();
+  await expect(page.locator("html")).toHaveClass(/dark/);
+  await assertTypes();
+});

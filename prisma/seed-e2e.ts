@@ -127,6 +127,43 @@ const hostileMermaidContent = [
   "```",
 ].join("\n");
 
+const mermaidTypesContent = [
+  "## 图表类型兼容",
+  "",
+  "安全清洗不能只保留流程图，还要覆盖时序图、状态图、ER 图与类图。",
+  "",
+  "```mermaid",
+  "sequenceDiagram",
+  "  participant A as 文章",
+  "  participant B as 渲染器",
+  "  A->>B: 请求 Markdown",
+  "  B-->>A: 安全 HTML",
+  "```",
+  "",
+  "```mermaid",
+  "stateDiagram-v2",
+  "  [*] --> Draft",
+  "  Draft --> Published: 审核通过",
+  "  Published --> [*]",
+  "```",
+  "",
+  "```mermaid",
+  "erDiagram",
+  "  POST ||--o{ TAG : 命中",
+  "  POST {",
+  "    string title",
+  "  }",
+  "```",
+  "",
+  "```mermaid",
+  "classDiagram",
+  "  class Article {",
+  "    +String title",
+  "    +publish()",
+  "  }",
+  "```",
+].join("\n");
+
 async function upsertPost(input: {
   slug: string;
   title: string;
@@ -239,6 +276,16 @@ async function main() {
     content: hostileMermaidContent,
     status: "PUBLISHED",
     publishedAt: new Date("2026-11-16T00:00:00.000Z"),
+    categoryId: engineering.id,
+  });
+
+  await upsertPost({
+    slug: "e2e-mermaid-types",
+    title: "Mermaid 类型兼容：时序、状态、ER 与类图",
+    summary: "用于验证安全边界不会清空非流程图类型的中文标签。",
+    content: mermaidTypesContent,
+    status: "PUBLISHED",
+    publishedAt: new Date("2026-11-15T00:00:00.000Z"),
     categoryId: engineering.id,
   });
 
