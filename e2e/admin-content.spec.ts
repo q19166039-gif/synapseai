@@ -245,6 +245,8 @@ test("首次保存后的详情导航期间编辑被锁定", async ({ page }) => 
   await page.getByRole("button", { name: "保存草稿" }).first().click();
   await expect(page.getByText("正在打开文章…")).toBeVisible({ timeout: 30_000 });
   await expect(page.locator('textarea[aria-label="Markdown 源码"]')).toBeDisabled();
+  await expect(page.locator("#post-title")).toBeDisabled();
+  await expect(page.locator("#post-summary")).toBeDisabled();
   release();
   await expect(page).toHaveURL(/\/admin\/posts\/[0-9a-f-]{36}$/, { timeout: 30_000 });
   await page.unroute(/\/admin\/posts\/[0-9a-f-]{36}(?:\?.*)?$/);

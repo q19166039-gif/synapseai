@@ -227,6 +227,7 @@ export function PostEditor({
         }
         try {
           window.sessionStorage.removeItem(`synapse-admin-draft:${result.id ?? postId ?? "new"}`);
+          window.sessionStorage.removeItem("synapse-admin-draft:new");
         } catch {
           // ignore storage failures
         }
@@ -590,6 +591,7 @@ export function PostEditor({
         </div>
       ) : null}
 
+      <fieldset disabled={navigationLocked} className="contents">
       <header className={cn("z-20 bg-[color:var(--background)]", !fullscreen && "sticky top-0 -mx-1 px-1 pb-2")}>
         <div className="flex flex-wrap items-center gap-2 rounded-xl border border-[color:var(--border)] bg-[color:var(--card)] px-3 py-2.5">
           <Link
@@ -778,6 +780,7 @@ export function PostEditor({
         快捷键：{`Ctrl/⌘ + S`} 保存，{`Ctrl/⌘ + Enter`} 发布；全屏时按 {`Esc`} 退出。
         {status === "PUBLISHED" ? " 已发布文章的 slug 已锁定。" : ""}
       </p>
+      </fieldset>
     </div>
   );
 }

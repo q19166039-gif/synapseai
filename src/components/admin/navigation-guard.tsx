@@ -12,25 +12,14 @@ export function setAdminLeaveGuard(guard: LeaveGuard | null): void {
 
 export function AdminNavigationGuard(): null {
   useEffect(() => {
-    let allowNext = false;
     const handler = () => {
-      if (allowNext) {
-        allowNext = false;
-        return;
-      }
       const guard = activeGuard;
       if (!guard?.dirty) return;
       if (window.confirm("有未保存的更改，离开会丢失。确定离开？")) return;
 
-      // 浏览器历史导航已经发生，而 Next 的 popstate 监听可能先执行。
-      // 取消离开时前进回编辑器；真正的草稿内容由 sessionStorage 恢复。
-      allowNext = true;
-      window.history.forward();
-      window.setTimeout(() => {
-        if (guard.url && window.location.pathname !== new URL(guard.url).pathname) {
-          window.location.assign(guard.url);
-        }
-      }, 300);
+      // 历史导航已经发生，方向可能是后退或前进。取消时不做方向判断，
+      // 直接重新打开编辑器 URL，由 sessionStorage 草稿恢复正文。
+      window.location.assign(guard.url);
     };
     window.addEventListener("popstate", handler);
     return () => window.removeEventListener("popstate", handler);
