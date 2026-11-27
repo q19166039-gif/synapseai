@@ -1,13 +1,15 @@
 # SynapseAI 2.0 · P1-08～P1-09 验收报告
 
-- 报告时间：2026-11-27（北京时间）
+- 报告时间：2026-11-28（北京时间）
 - PR：`#14` <https://github.com/q19166039-gif/synapseai/pull/14>（**Draft，未合并、未部署**）
 - 分支：`feat/p1-08-09-admin-content`
-- 产品代码验收提交：`53ee6343bf5017b3347b9e4b07411918ac26cfa9`
-- 测试稳定性提交：`56542d1dd4c51e54deed03a7c54dffe473f0353d`（仅 `e2e/auth.spec.ts`）
+- 最终代码与测试 HEAD：`786a88d92cbf81f896243138f30bb7867c1337ae`
+- 已发布自动保存修复：`281d9c2a99e6a947cdc2abe079105ca949a614d0`
+- 测试稳定性提交：`d7ffdc6846131e94b67aba3f76132d0681b4d6fb`（仅 `e2e/auth.spec.ts`）
+- 第十轮产品代码验收：`53ee6343bf5017b3347b9e4b07411918ac26cfa9`
 - 基线：`origin/main@d1bf13d86112efda44d1bda1d5faa577f35679d3`（PR #13 合并后的生产基线）
 - 范围：P1-08 Markdown 编辑器与实时预览；P1-09 文章草稿、编辑、发布、归档、恢复；分类、标签、置顶、操作日志；后台 UI 设计规范
-- 结论：**功能与数据、安全、UI、草稿生命周期验收通过；第十轮独立审查通过。PR 保持 Draft，等待最终 ChatGPT 独立审查；未合并、未部署，生产未改动。**
+- 结论：**功能与数据、安全、UI、草稿生命周期验收通过；第十轮与第十一轮定向审查通过。PR 保持 Draft，等待最终 ChatGPT 独立审查；未合并、未部署，生产未改动。**
 
 ## 1. 结论摘要
 
@@ -17,7 +19,8 @@
 | 安全边界 | 通过 | 管理员会话 + CSRF + Origin；Markdown 服务端清洗；CI 安全门禁 |
 | 数据一致性 | 通过 | 乐观锁、slug 锁定、归档语义、分类/标签关联删除保护、审计事务 |
 | UI 与响应式 | 通过 | 12 张 CI 实拍截图；桌面/移动/深色/全屏 |
-| 草稿生命周期 | 通过 | 方案 A 取消导航历史重建；7 条导航专项 + 12 条后台回归；完整 E2E 45/45 |
+| 草稿生命周期 | 通过 | 方案 A 取消导航历史重建；7 条导航专项 + 13 条后台回归；完整 E2E 46/46 |
+| 已发布内容保护 | 通过 | 仅 DRAFT 服务端自动保存；PUBLISHED autosave 服务端独立拒绝；真实浏览器 + PostgreSQL 回归 |
 | 合并 / 生产部署 | **等待最终审查** | PR 保持 Draft；未合并、未部署 |
 
 ## 2. 交付范围
@@ -54,7 +57,7 @@
 
 ## 3. 测试与 CI 证据
 
-### 3.1 本地验证（最终代码 `56542d1`；产品代码 `53ee634`）
+### 3.1 第十轮本地验证（历史记录；最终数据见 4.5）
 
 | 检查 | 结果 | 说明 |
 | --- | --- | --- |
@@ -116,6 +119,7 @@ CI 同批 artifact 与本目录文件对应；桌面 1440×1100，移动 390×84
 | 9 | `3eba3b6` | 阻断 | 改写目标历史条目造成 URL/tree/index 分叉；无 Navigation API 取消后退仍刷新列表离开 |
 | 10-a | `5f8de11` | 阻断 | 离开授权为全局布尔值，站内确认后 1.5 秒内无关刷新会跳过 `beforeunload`（P2） |
 | 10-b | `53ee634` | **通过** | 上一项 P2 已消除；未发现本轮新增 P1/P2 |
+| 11 | `786a88d` | **定向通过** | ChatGPT 新 P1：PUBLISHED autosave 会更新公开内容；已修复，新增 P1/P2 为 0 |
 
 第十轮 10-a 原文见 `/tmp/p108-codex-rereview10.md`；10-b 原文见 `/tmp/p108-codex-rereview10b.md`，最终结论摘要归档于 `docs/p1-08-09/INDEPENDENT-REVIEW-ROUND10.md`。
 
@@ -140,11 +144,55 @@ CI 同批 artifact 与本目录文件对应；桌面 1440×1100，移动 390×84
 - 确认站内离开后目标路由未完成前刷新：原生 `beforeunload` 仍出现，取消刷新后正文仍在。
 - 版本冲突改为“确认离开→回列表→重新打开文章”，仍覆盖真实服务器版本差异与草稿迁移。
 
+### 4.5 第十一轮定向整改：已发布文章自动保存越权
+
+ChatGPT 通过 GitHub 连接器读取 `d609587` 后，确认第十轮方案 A 两项旧 P1 已消除，但新增 P1：**已发布文章自动保存会直接更新公开内容**。
+
+#### 修复
+
+- `savePostAction` 在事务内读取当前状态后，若 `current.status === PUBLISHED` 或为任何非 DRAFT 状态且 `operation === autosave`，在正文、元数据、标签关联写入前直接拒绝；返回 `VALIDATION`，不依赖前端禁用。
+- 编辑器自动保存 effect 仅 `status === DRAFT` 时启动；PUBLISHED/ARCHIVED 修改只写本地草稿。
+- 已发布文章新增明确提示：“不会自动保存；修改只保留在本地草稿；点击更新发布（或 Ctrl/⌘ + S）后公开页面立即更新”。
+- 已发布状态隐藏重复的“保存更改”按钮；主按钮仍为“更新发布”，`Ctrl/⌘ + S` 对已发布明确等同更新发布。
+- `publish` 对 ARCHIVED 直接拒绝，必须先 `restore`；`archive` 仅 PUBLISHED、`restore` 仅 ARCHIVED。归档状态 `Ctrl/⌘ + Enter` 改为 `restore`，提示为“恢复发布”，避免新增状态检查后快捷键失效。
+- 乐观锁、管理员身份、CSRF、同源、审计事务、slug 锁定与 `publishedAt` 语义均保留。
+
+#### 回归
+
+新增 `e2e/admin-content.spec.ts` 真实 Chromium + 真实 PostgreSQL 用例，覆盖：
+
+1. 草稿 autosave 正常写入数据库；
+2. 发布后修改标题/正文，等待 2600ms 超过 1600ms 自动保存周期，数据库标题/正文/`updatedAt` 与公开页面均不变；
+3. 离开保护取消后保留正文；确认离开、重新打开后恢复本地草稿；
+4. 捕获真实 autosave Server Action 的 `Next-Action` 与请求体，改 id/status/版本后直接重放到已发布文章；携带不同标题、正文、摘要、分类、置顶、标签，断言返回明确拒绝，数据库完整字段、`updatedAt` 与 `post_tags` 均不变；
+5. 点击“更新发布”后数据库与公开页面变为新标题/新正文。
+
+#### 验证结果（最终 HEAD `786a88d`）
+
+| 检查 | 结果 | 证据 |
+| --- | --- | --- |
+| `pnpm lint` / `pnpm typecheck` | 通过 | 最终 HEAD |
+| production build | 通过 | `/tmp/p108-build-p1fix2.log` |
+| 单元测试 | **92/92** | `/tmp/p108-unit-p1fix.log` |
+| 后台专项 | **20/20** | `admin-content` 13 + `admin-navigation` 7 |
+| 完整本地 E2E | **46/46** | 2.8m；Chromium + 真实 PostgreSQL；`/tmp/p108-e2e-full-p1fix3.log` |
+| GitHub Actions | **success，12/12 必需 Job，ARM64 skipped** | run [46051201930](https://github.com/q19166039-gif/synapseai/actions/runs/46051201930) |
+
+中间提交 `281d9c2` 的 CI run `46044981828` 在既有认证用例“恶意 next 参数”失败：61 秒等待在 CI 边界仍落入上一全局登录预算窗口，非产品修复失败。`d7ffdc6` 仅把等待改为 90 秒、超时上限 180 秒，随后 run `46046839573` 全绿；最终 `786a88d` run `46051201930` 再次全绿。
+
+#### 定向复审
+
+- 载体为本机 `codex` CLI（`gpt-6.1-sol`，`--sandbox read-only --ephemeral`），只读，未修改、合并或部署。
+- 第一轮在 `d7ffdc6` 结论：新增 P1/P2 均无；列两项技术债：直接重放未覆盖完整元数据/标签、归档快捷键仍指向 publish。
+- 最终在 `786a88d` 复核增量：归档快捷键改 restore、提示同步；重放覆盖摘要/分类/置顶/标签与 `post_tags`；结论 **新增 P1: 0，新增 P2: 0，允许定向复审通过**。
+- 审查原文：`/tmp/p108-codex-review-p1.md`、`/tmp/p108-codex-review-p1-final.md`；归档见 `docs/p1-08-09/INDEPENDENT-REVIEW-ROUND11.md`。
+- 审查不冒充“运行 E2E 通过”；运行证据以本地日志和 CI run `46051201930` 为准。
+
 ## 5. 已知剩余问题
 
 ### 5.1 阻断
 
-- 无。第十轮 10-b 在限定范围（草稿安全、导航状态一致性、本轮回归）通过。
+- 无。第十轮 10-b 在限定范围通过；第十一轮在 `786a88d` 针对已发布自动保存及影响范围定向复审通过（新增 P1/P2 均为 0）。
 
 ### 5.2 非阻断
 

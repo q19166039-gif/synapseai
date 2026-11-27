@@ -1,11 +1,13 @@
 # P1-08/09 独立审查记录
 
 - 审查对象：PR `#14`，`feat/p1-08-09-admin-content`
-- 产品代码提交：`53ee6343bf5017b3347b9e4b07411918ac26cfa9`
-- 测试稳定性提交：`56542d1dd4c51e54deed03a7c54dffe473f0353d`
+- 最终代码与测试 HEAD：`786a88d92cbf81f896243138f30bb7867c1337ae`
+- 已发布自动保存修复：`281d9c2a99e6a947cdc2abe079105ca949a614d0`
+- 认证测试稳定性：`d7ffdc6846131e94b67aba3f76132d0681b4d6fb`
+- 第十轮产品代码验收：`53ee6343bf5017b3347b9e4b07411918ac26cfa9`
 - 基线：`d1bf13d86112efda44d1bda1d5faa577f35679d3`
 - 状态：PR Draft；**未合并、未部署生产**
-- 最终结论：**第十轮限定范围独立审查通过；等待最终 ChatGPT 网页独立审查**
+- 最终结论：**第十轮与第十一轮定向审查通过；等待最终 ChatGPT 网页独立审查**
 
 ## 1. 载体说明
 
@@ -34,6 +36,7 @@ codex exec --sandbox read-only --ephemeral -m gpt-6.1-sol
 | 9 | `3eba3b6` | 阻断 | 目标条目改写导致 URL/tree/index 分叉；无 API 取消仍刷新离开 |
 | 10-a | `5f8de11` | 阻断 | 离开授权残留，站内确认后 1.5 秒内无关刷新跳过 `beforeunload` |
 | 10-b | `53ee634` | **通过** | 授权 P2 已消除；限定范围未发现新增 P1/P2 |
+| 11 | `786a88d` | **定向通过** | ChatGPT 新 P1：PUBLISHED autosave 会直接更新公开内容；已修复，新增 P1/P2 为 0 |
 
 第九轮确认问题不是“少一个 if”，而是在历史遍历已提交后原地恢复的结构性缺陷。用户批准方案 A 后，第十轮改为“使用编辑器挂载时捕获的完整 state 新建历史条目”，而不是改写目标条目。
 
@@ -65,6 +68,25 @@ codex exec --sandbox read-only --ephemeral -m gpt-6.1-sol
 - revision 成功状态与当前 revision 分开判断；首次 dirty 渲染不误报失败；冲突迁移失败保留源稿，导航锁定时跳过普通写入。
 - 冲突测试仍覆盖真实数据库版本差异与迁移路径。
 
+### 3.4 第十一轮：已发布文章自动保存越权
+
+ChatGPT 通过 GitHub 连接器读取实际 HEAD `d609587`，确认第十轮方案 A 两项旧 P1 已消除，但新增 P1：已发布文章编辑后自动保存会更新公开记录。
+
+修复与影响范围：
+
+- 服务端 `savePostAction` 对非 DRAFT 的 `autosave` 在正文、元数据、标签写入前独立拒绝；不依赖前端。
+- 编辑器仅 DRAFT 启动服务器自动保存；已发布修改只保留本地草稿、预览与未保存提示。
+- 已发布 UI 明确说明自动保存关闭、点击“更新发布”或 Ctrl/⌘ + S 才更新公开页面；隐藏重复“保存更改”。
+- `publish` 禁止 ARCHIVED 直接发布；归档 Ctrl/⌘ + Enter 改为 `restore`，提示同步为“恢复发布”。
+- 回归覆盖草稿 autosave、等待超过周期后数据库/公开页面不变、直接重放已发布 autosave 被拒（正文、摘要、分类、置顶、标签、`post_tags`、`updatedAt`）、离开保护与本地恢复、手动“更新发布”后公开内容更新。
+
+审查结论：
+
+- 第一次在 `d7ffdc6`：新增 P1/P2 为 0；技术债为“直接重放未覆盖完整元数据/标签”“归档快捷键仍指向 publish”。
+- 最终在 `786a88d`：上述两项已修正；新增 P1: 0，新增 P2: 0；**允许本轮定向复审通过**。
+- 审查为静态只读复核，不冒充 E2E 运行证据；运行证据见本地 46/46 与 CI run `46051201930`。
+- 审查原文：`/tmp/p108-codex-review-p1.md`、`/tmp/p108-codex-review-p1-final.md`；归档见 `docs/p1-08-09/INDEPENDENT-REVIEW-ROUND11.md`。
+
 ## 4. 非阻断问题
 
 - 新增“确认离开后、目标路由未完成前刷新”用例未断言 route 拦截确实命中，也未量测 1.5 秒旧授权窗口；证据可加强。
@@ -84,14 +106,15 @@ codex exec --sandbox read-only --ephemeral -m gpt-6.1-sol
 
 - 产品构建：`53ee634` production build 成功；`56542d1` 与它的唯一差异是 `e2e/auth.spec.ts`。
 - 单元：92/92。
-- 后台专项：19/19（`admin-content` 12 + `admin-navigation` 7）。
-- 完整本地 E2E：45/45，2.2m，真实 Chromium + 真实 PostgreSQL。
+- 后台专项：20/20（`admin-content` 13 + `admin-navigation` 7）。
+- 完整本地 E2E：46/46，2.8m，真实 Chromium + 真实 PostgreSQL。
 - 新增浏览器覆盖：有/无 Navigation API、双存储失败、连续后退取消、前进取消、取消后继续保存、取消后点击其他导航、最终确认离开、首次保存 new→ID、干净导航、保存后继续输入且持久化失败、正文复制、`pushState` 抛错、确认离开后刷新。
-- CI `53ee634` run `46033024040`：Playwright E2E 因既有认证用例触及 40 次/分钟进程内登录预算失败；其余 11 Job success。`56542d1` 只修正测试等待，最终 HEAD CI 结果以验收报告第 3.4 节为准。
+- 第十轮 CI `53ee634` run `46033024040`：Playwright E2E 因既有认证用例触及 40 次/分钟进程内登录预算失败；其余 11 Job success。
+- 第十一轮中间修复 `281d9c2` run `46044981828`：认证用例 61 秒等待仍落入上一预算窗口，E2E failure；`d7ffdc6` 改为等待 90 秒后 run `46046839573` success；最终 `786a88d` run `46051201930` success，13 Job 中 12 success、ARM64 skipped。
 - CI 通过不等于审查通过；两者是独立门禁。
 
 ## 6. 门禁结论
 
-- **是否允许合并：否（等待最终 ChatGPT 网页审查与最终 HEAD CI）。**
+- **是否允许合并：否（等待最终 ChatGPT 网页审查）；第十一轮定向复审已通过，最终 HEAD CI `46051201930` success。**
 - **是否允许部署生产：否。**
 - PR #14 保持 Draft；生产未触碰。
