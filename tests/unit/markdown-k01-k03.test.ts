@@ -6,9 +6,20 @@
  * - 代码块/公式降级与 degraded 计数
  */
 import { describe, expect, it } from "vitest";
-import { MARKDOWN_LIMITS, renderMarkdown } from "@/lib/markdown";
+import { fromHtml } from "hast-util-from-html";
+import { toText } from "hast-util-to-text";
+import { visit } from "unist-util-visit";
+import { MARKDOWN_LIMITS, MarkdownRenderError, createRenderLimiter, renderMarkdown } from "@/lib/markdown";
 
 const has = (html: string, value: string) => html.toLowerCase().includes(value.toLowerCase());
+
+function firstPreText(html: string): string {
+  let result = "";
+  visit(fromHtml(html), "element", (node) => {
+    if (node.tagName === "pre" && !result) result = toText(node);
+  });
+  return result;
+}
 
 describe("K01 Markdown 清洗边界", () => {
   it("相邻/嵌套危险 HTML 被整体移除，不产生 script、事件属性或数组越界", async () => {
@@ -211,6 +222,65 @@ describe("K03 Markdown 资源预算", () => {
     expect(rendered.html).toContain("E=mc^2");
   });
 
+  it("公式预算只作用于 math/inlineMath AST，Bash 代码与行内变量保持原文", async () => {
+    const bashSource = [
+      'echo "$HOME"',
+      'for f in $(ls); do echo "${f}"; done',
+      "printf '%s\\n' \"$PATH\"",
+      'echo "$$" "$1" "$@"',
+      "awk '{print $1}' file.txt",
+    ].join("\n");
+    const source = [
+      "## 代码保护",
+      "",
+      "```bash",
+      bashSource,
+      "```",
+      "",
+      "行内代码 `echo $HOME` 与普通变量 $PATH 保持原样。",
+      "",
+      "$$",
+      "\\frac{1}{3}",
+      "$$",
+    ].join("\n");
+
+    const rendered = await renderMarkdown(source);
+    expect(rendered.degraded.mathFormulas).toBe(0);
+    expect(firstPreText(rendered.html).trimEnd()).toBe(bashSource);
+    expect(rendered.html).toContain("echo $HOME");
+    expect(rendered.html).toContain("$PATH");
+    expect(rendered.html).toContain("katex");
+  });
+
+  it("多行公式按 math 节点正常渲染", async () => {
+    const rendered = await renderMarkdown(
+      [
+        "$$",
+        "\\begin{aligned}",
+        "a &= b + c \\\\",
+        "d &= e + f",
+        "\\end{aligned}",
+        "$$",
+      ].join("\n"),
+    );
+    expect(rendered.degraded.mathFormulas).toBe(0);
+    expect(rendered.html).toContain("katex");
+    expect(rendered.html).toContain("<math");
+  });
+
+  it("超限公式与正常代码混合时只降级公式，代码复制文本不变", async () => {
+    const formula = "x".repeat(MARKDOWN_LIMITS.maxMathChars + 10);
+    const bashSource = 'echo "$HOME" && printf "%s\\n" "$PATH"';
+    const rendered = await renderMarkdown(
+      ["$$" + formula + "$$", "", "```bash", bashSource, "```"].join("\n"),
+    );
+    expect(rendered.degraded.mathFormulas).toBe(1);
+    expect(rendered.html).toContain("公式超过安全限制");
+    expect(rendered.html).not.toContain("katex");
+    expect(rendered.html).toContain("github-light");
+    expect(firstPreText(rendered.html).trimEnd()).toBe(bashSource);
+  });
+
   it("预算常量与统一策略一致", () => {
     expect(MARKDOWN_LIMITS).toMatchObject({
       maxBytes: 200_000,
@@ -225,5 +295,78 @@ describe("K03 Markdown 资源预算", () => {
       maxConcurrentRenders: 2,
       maxRenderQueue: 8,
     });
+  });
+});
+
+describe("K03-B 资源超限闭环", () => {
+  it("正文超过 200 KB 时抛出类型化 CONTENT_TOO_LARGE，而不是通用错误", async () => {
+    const oversized = "x".repeat(MARKDOWN_LIMITS.maxBytes + 1);
+    await expect(renderMarkdown(oversized)).rejects.toMatchObject({
+      name: "MarkdownRenderError",
+      code: "CONTENT_TOO_LARGE",
+    });
+  });
+
+  it("队列饱和抛出 QUEUE_FULL，释放后等待者按顺序交接且 active 不超限", async () => {
+    const limiter = createRenderLimiter(1, 1);
+    let releaseFirst!: () => void;
+    const firstGate = new Promise<void>((resolve) => {
+      releaseFirst = resolve;
+    });
+
+    const first = limiter.run(async () => {
+      await firstGate;
+      return "first";
+    });
+    await Promise.resolve();
+    expect(limiter.snapshot()).toEqual({ active: 1, waiting: 0 });
+
+    let releaseSecond!: () => void;
+    const secondGate = new Promise<void>((resolve) => {
+      releaseSecond = resolve;
+    });
+    const second = limiter.run(async () => {
+      await secondGate;
+      return "second";
+    });
+    await Promise.resolve();
+    expect(limiter.snapshot()).toEqual({ active: 1, waiting: 1 });
+
+    const third = limiter.run(async () => "third");
+    await expect(third).rejects.toBeInstanceOf(MarkdownRenderError);
+    await expect(third).rejects.toMatchObject({ code: "QUEUE_FULL" });
+
+    releaseFirst();
+    await expect(first).resolves.toBe("first");
+    expect(limiter.snapshot()).toEqual({ active: 1, waiting: 0 });
+    releaseSecond();
+    await expect(second).resolves.toBe("second");
+    expect(limiter.snapshot()).toEqual({ active: 0, waiting: 0 });
+  });
+
+  it("并发上限严格成立，任务异常后槽位恢复", async () => {
+    const limiter = createRenderLimiter(1, 3);
+    let running = 0;
+    let maxRunning = 0;
+    const task = (name: string) =>
+      limiter.run(async () => {
+        running += 1;
+        maxRunning = Math.max(maxRunning, running);
+        await new Promise((resolve) => setTimeout(resolve, 15));
+        running -= 1;
+        return name;
+      });
+
+    await expect(Promise.all(["a", "b", "c", "d"].map(task))).resolves.toEqual(["a", "b", "c", "d"]);
+    expect(maxRunning).toBe(1);
+    expect(limiter.snapshot()).toEqual({ active: 0, waiting: 0 });
+
+    await expect(
+      limiter.run(async () => {
+        throw new Error("render failed");
+      }),
+    ).rejects.toThrow("render failed");
+    expect(limiter.snapshot()).toEqual({ active: 0, waiting: 0 });
+    await expect(limiter.run(async () => "recovered")).resolves.toBe("recovered");
   });
 });

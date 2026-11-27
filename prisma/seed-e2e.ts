@@ -164,6 +164,8 @@ const mermaidTypesContent = [
   "```",
 ].join("\n");
 
+const oversizedContent = ["## 超限正文", "", "x".repeat(200_100)].join("\n");
+
 async function upsertPost(input: {
   slug: string;
   title: string;
@@ -286,6 +288,16 @@ async function main() {
     content: mermaidTypesContent,
     status: "PUBLISHED",
     publishedAt: new Date("2026-11-15T00:00:00.000Z"),
+    categoryId: engineering.id,
+  });
+
+  await upsertPost({
+    slug: "e2e-content-too-large",
+    title: "超限正文：资源保护提示",
+    summary: "用于验证正文超过 200 KB 时页面给出明确提示而不是通用服务器错误。",
+    content: oversizedContent,
+    status: "PUBLISHED",
+    publishedAt: new Date("2026-11-14T00:00:00.000Z"),
     categoryId: engineering.id,
   });
 

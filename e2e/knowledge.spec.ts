@@ -286,3 +286,16 @@ test("K02 时序/状态/ER/类图在深浅色下均保留标签且无外来结�
   await expect(page.locator("html")).toHaveClass(/dark/);
   await assertTypes();
 });
+
+test("K03-B 超限正文显示明确安全提示，不返回通用服务器错误", async ({ page }) => {
+  await page.setViewportSize({ width: 1440, height: 1000 });
+  const res = await page.goto("/posts/e2e-content-too-large");
+  expect(res?.status()).toBe(200);
+  await expect(page.getByRole("heading", { level: 1 })).toContainText("超限正文");
+
+  const alert = page.locator('[role="alert"][data-render-error="CONTENT_TOO_LARGE"]');
+  await expect(alert).toContainText("正文暂时无法渲染");
+  await expect(alert).toContainText("200 KB");
+  await expect(alert).toHaveAttribute("data-render-error", "CONTENT_TOO_LARGE");
+  await expect(page.locator(".article-body")).toHaveCount(0);
+});

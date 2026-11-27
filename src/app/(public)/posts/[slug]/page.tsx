@@ -4,7 +4,8 @@ import { notFound } from "next/navigation";
 import { cache } from "react";
 import { ArticleEnhancers } from "@/components/public/article-enhancers";
 import { ArticleToc } from "@/components/public/article-toc";
-import { plainTextExcerpt, renderMarkdown } from "@/lib/markdown";
+import { MARKDOWN_LIMITS, MarkdownRenderError, plainTextExcerpt, renderMarkdown } from "@/lib/markdown";
+import type { RenderedMarkdown } from "@/lib/markdown";
 import { slugSchema } from "@/lib/validation";
 import { getPublicPostBySlug, listPublicCategories } from "@/server/db/posts";
 
@@ -56,10 +57,20 @@ export default async function PostPage({ params }: { params: Promise<{ slug: str
   const post = await getPost(parsed.data);
   if (!post) notFound();
 
-  const [rendered, categories] = await Promise.all([
-    renderMarkdown(post.content),
-    listPublicCategories(),
-  ]);
+  const categories = await listPublicCategories();
+  let rendered: RenderedMarkdown | null = null;
+  let renderFailure: MarkdownRenderError | null = null;
+  try {
+    rendered = await renderMarkdown(post.content);
+  } catch (error) {
+    if (!(error instanceof MarkdownRenderError)) throw error;
+    renderFailure = error;
+  }
+  const toc = rendered?.toc ?? [];
+  const renderFailureMessage =
+    renderFailure?.code === "CONTENT_TOO_LARGE"
+      ? `正文超过 ${MARKDOWN_LIMITS.maxBytes / 1000} KB 安全上限，已停止渲染。请联系作者精简正文后重试。`
+      : "当前渲染任务过多，请稍后刷新重试。";
 
   const description = post.summary || plainTextExcerpt(post.content, 160);
   const authorName = post.author.name ?? "SynapseAI";
@@ -141,11 +152,11 @@ export default async function PostPage({ params }: { params: Promise<{ slug: str
             ))}
           </div>
 
-          {rendered.toc.length > 0 ? (
+          {toc.length > 0 ? (
             <details className="mt-5 rounded-xl border border-[color:var(--border)] bg-[color:var(--card)] p-3 xl:hidden">
               <summary className="cursor-pointer text-sm font-medium">文章目录</summary>
               <ol className="mt-2 space-y-1 text-sm">
-                {rendered.toc.map((item) => (
+                {toc.map((item) => (
                   <li key={item.id} className={item.depth === 3 ? "pl-3" : ""}>
                     <a href={`#${item.id}`} className="block rounded px-1 py-1 text-[color:var(--muted)] hover:text-sky-700 dark:hover:text-sky-300">{item.text}</a>
                   </li>
@@ -155,13 +166,26 @@ export default async function PostPage({ params }: { params: Promise<{ slug: str
           ) : null}
 
           {/* 服务端生成的 HTML 已经过 allowDangerousHtml=false、rehype-sanitize 白名单与独立 SVG 边界；不使用 raw HTML / MDX。 */}
-          <div className="article-body mt-6" dangerouslySetInnerHTML={{ __html: rendered.html }} />
-          {/* key 保证客户端从文章 A 切到 B 时先卸载旧副作用，避免旧异步 Mermaid/监听污染新文章。 */}
-          <ArticleEnhancers key={post.id} postKey={post.id} />
+          {renderFailure ? (
+            <div
+              role="alert"
+              data-render-error={renderFailure.code}
+              className="mt-6 rounded-xl border border-amber-300 bg-amber-50 p-5 text-amber-950 dark:border-amber-800 dark:bg-amber-950 dark:text-amber-100"
+            >
+              <p className="font-medium">正文暂时无法渲染</p>
+              <p className="mt-1 text-sm leading-6">{renderFailureMessage}</p>
+            </div>
+          ) : rendered ? (
+            <>
+              <div className="article-body mt-6" dangerouslySetInnerHTML={{ __html: rendered.html }} />
+              {/* key 保证客户端从文章 A 切到 B 时先卸载旧副作用，避免旧异步 Mermaid/监听污染新文章。 */}
+              <ArticleEnhancers key={post.id} postKey={post.id} />
+            </>
+          ) : null}
         </article>
 
         <aside className="hidden xl:block xl:sticky xl:top-20 self-start" aria-label="文章目录">
-          <ArticleToc key={post.id} items={rendered.toc} />
+          <ArticleToc key={post.id} items={toc} />
         </aside>
       </div>
     </div>

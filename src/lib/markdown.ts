@@ -1,6 +1,7 @@
 import { fromHtml } from "hast-util-from-html";
 import { toText } from "hast-util-to-text";
 import type { Element, ElementContent, Root as HastRoot, RootContent } from "hast";
+import type { Root as MdastRoot, RootContent as MdastRootContent } from "mdast";
 import rehypeKatex from "rehype-katex";
 import rehypeSanitize, { defaultSchema } from "rehype-sanitize";
 import rehypeSlug from "rehype-slug";
@@ -52,6 +53,23 @@ export const MARKDOWN_LIMITS = {
   maxConcurrentRenders: 2,
   maxRenderQueue: 8,
 } as const;
+
+/** 公式预算只约束 KaTeX 的展开规模，不参与正文大小限制。 */
+const KATEX_MAX_EXPAND = 100;
+const KATEX_MAX_SIZE = 50;
+
+export type MarkdownRenderErrorCode = "CONTENT_TOO_LARGE" | "QUEUE_FULL";
+
+/** 资源超限使用类型化错误，路由层据此给出明确提示，而不是通用 500。 */
+export class MarkdownRenderError extends Error {
+  readonly code: MarkdownRenderErrorCode;
+
+  constructor(code: MarkdownRenderErrorCode, message: string) {
+    super(message);
+    this.name = "MarkdownRenderError";
+    this.code = code;
+  }
+}
 
 export interface TocItem {
   id: string;
@@ -580,98 +598,115 @@ function addHeadingAnchors(tree: HastRoot): void {
   });
 }
 
-/** 在解析前替换超预算公式，确保 KaTeX 不会对危险复杂度执行展开。 */
-function degradeMathSource(source: string, onDegraded: () => void): string {
-  const out: string[] = [];
-  let index = 0;
-  let count = 0;
+/**
+ * K03-A：公式预算只在 remark-math 解析出的 math/inlineMath AST 节点上执行。
+ * 代码块、行内代码、普通文本及 Shell 变量不会进入这里，也不会被改写。
+ * 超限公式替换为普通 text/paragraph 节点，避免 KaTeX 继续展开。
+ */
+function remarkMathBudget(onDegraded: () => void) {
+  return (tree: MdastRoot) => {
+    let formulaCount = 0;
 
-  while (index < source.length) {
-    if (source[index] === "\\") {
-      out.push(source.slice(index, index + 2));
-      index += 2;
-      continue;
-    }
-    if (source[index] !== "$") {
-      out.push(source.charAt(index));
-      index += 1;
-      continue;
-    }
+    visit(tree, (node, index, parent) => {
+      if (node.type !== "math" && node.type !== "inlineMath") return;
+      formulaCount += 1;
 
-    const double = source[index + 1] === "$";
-    const delimiter = double ? "$$" : "$";
-    const start = index + delimiter.length;
-    let end = -1;
-    if (double) {
-      end = source.indexOf("$$", start);
-    } else {
-      for (let cursor = start; cursor < source.length; cursor += 1) {
-        if (source[cursor] === "\\") {
-          cursor += 1;
-          continue;
-        }
-        if (source[cursor] === "\n") break;
-        if (source[cursor] === "$") {
-          end = cursor;
-          break;
-        }
-      }
-    }
-    if (end < 0) {
-      out.push(source.charAt(index));
-      index += 1;
-      continue;
-    }
+      const source = node.value;
+      const overLimit =
+        formulaCount > MARKDOWN_LIMITS.maxMathFormulas ||
+        source.length > MARKDOWN_LIMITS.maxMathChars ||
+        mathComplexity(source) > MARKDOWN_LIMITS.maxMathCommands;
+      if (!overLimit || parent === undefined || index === undefined) return;
 
-    const body = source.slice(start, end);
-    count += 1;
-    const overLimit =
-      count > MARKDOWN_LIMITS.maxMathFormulas ||
-      body.length > MARKDOWN_LIMITS.maxMathChars ||
-      mathComplexity(body) > MARKDOWN_LIMITS.maxMathCommands;
-    if (overLimit) {
       onDegraded();
-      out.push(`[公式超过安全限制，已按纯文本显示] ${body.replace(/\$/g, "\\$")}`);
-    } else {
-      out.push(source.slice(index, end + delimiter.length));
+      const textNode = {
+        type: "text" as const,
+        value: `[公式超过安全限制，已按纯文本显示] ${source}`,
+      };
+      if (node.type === "inlineMath") {
+        (parent.children as MdastRootContent[])[index] = textNode;
+      } else {
+        (parent.children as MdastRootContent[])[index] = {
+          type: "paragraph",
+          children: [textNode],
+        };
+      }
+    });
+  };
+}
+
+interface RenderLimiterSnapshot {
+  active: number;
+  waiting: number;
+}
+
+export interface RenderLimiter {
+  run<T>(task: () => Promise<T>): Promise<T>;
+  snapshot(): RenderLimiterSnapshot;
+}
+
+/**
+ * K03-B：并发槽位只在真正空闲时递减；有等待者时直接把槽位交接给下一个任务，
+ * 避免 release 与 waiter 各自加计数造成并发上限被突破。
+ */
+export function createRenderLimiter(maxConcurrent: number, maxQueue: number): RenderLimiter {
+  let active = 0;
+  const waiters: Array<() => void> = [];
+
+  async function acquire(): Promise<void> {
+    if (active < maxConcurrent) {
+      active += 1;
+      return;
     }
-    index = end + delimiter.length;
+    if (waiters.length >= maxQueue) {
+      throw new MarkdownRenderError(
+        "QUEUE_FULL",
+        `Markdown 渲染队列已满（上限 ${maxQueue} 个等待任务）`,
+      );
+    }
+    await new Promise<void>((resolve) => waiters.push(resolve));
   }
 
-  return out.join("");
-}
-
-let activeRenders = 0;
-const renderWaiters: Array<() => void> = [];
-
-async function acquireRenderSlot(): Promise<void> {
-  if (activeRenders < MARKDOWN_LIMITS.maxConcurrentRenders) {
-    activeRenders += 1;
-    return;
+  function release(): void {
+    const next = waiters.shift();
+    if (next) {
+      // 槽位直接从完成的任务交接给等待者，active 保持不变。
+      next();
+      return;
+    }
+    active -= 1;
   }
-  if (renderWaiters.length >= MARKDOWN_LIMITS.maxRenderQueue) {
-    throw new Error("Markdown 渲染队列已满");
-  }
-  await new Promise<void>((resolve) => renderWaiters.push(resolve));
-  activeRenders += 1;
+
+  return {
+    async run<T>(task: () => Promise<T>): Promise<T> {
+      await acquire();
+      try {
+        return await task();
+      } finally {
+        release();
+      }
+    },
+    snapshot() {
+      return { active, waiting: waiters.length };
+    },
+  };
 }
 
-function releaseRenderSlot(): void {
-  activeRenders -= 1;
-  const next = renderWaiters.shift();
-  if (next) next();
-}
+const renderLimiter = createRenderLimiter(
+  MARKDOWN_LIMITS.maxConcurrentRenders,
+  MARKDOWN_LIMITS.maxRenderQueue,
+);
 
 async function renderMarkdownInternal(source: string): Promise<RenderedMarkdown> {
   if (Buffer.byteLength(source, "utf8") > MARKDOWN_LIMITS.maxBytes) {
-    throw new Error("Markdown 内容超过大小上限");
+    throw new MarkdownRenderError(
+      "CONTENT_TOO_LARGE",
+      `Markdown 内容超过 ${MARKDOWN_LIMITS.maxBytes} 字节大小上限`,
+    );
   }
   const toc: TocItem[] = [];
   let hasMermaid = false;
   const degraded = { codeBlocks: 0, mermaidBlocks: 0, mathFormulas: 0 };
-  const preparedSource = degradeMathSource(source, () => {
-    degraded.mathFormulas += 1;
-  });
 
   const highlighter = await getHighlighter();
   const loaded = new Set(highlighter.getLoadedLanguages());
@@ -680,6 +715,9 @@ async function renderMarkdownInternal(source: string): Promise<RenderedMarkdown>
     .use(remarkParse)
     .use(remarkGfm)
     .use(remarkMath)
+    .use(remarkMathBudget, () => {
+      degraded.mathFormulas += 1;
+    })
     .use(remarkRehype, { allowDangerousHtml: false })
     .use(rehypeSlug)
     .use(rehypeCallouts)
@@ -688,6 +726,8 @@ async function renderMarkdownInternal(source: string): Promise<RenderedMarkdown>
       strict: "error",
       trust: false,
       output: "htmlAndMathml",
+      maxExpand: KATEX_MAX_EXPAND,
+      maxSize: KATEX_MAX_SIZE,
     })
     .use(() => async (tree: HastRoot) => {
       type Candidate = {
@@ -872,21 +912,19 @@ async function renderMarkdownInternal(source: string): Promise<RenderedMarkdown>
     })
     .use(rehypeStringify, { allowDangerousHtml: false });
 
-  const html = String(await processor.process(preparedSource));
+  const html = String(await processor.process(source));
   return { html, toc, hasMermaid, degraded };
 }
 
 /** 仅在服务端调用。所有 Markdown 都要经过大小/资源预算与并发限制。 */
 export async function renderMarkdown(source: string): Promise<RenderedMarkdown> {
   if (Buffer.byteLength(source, "utf8") > MARKDOWN_LIMITS.maxBytes) {
-    throw new Error("Markdown 内容超过大小上限");
+    throw new MarkdownRenderError(
+      "CONTENT_TOO_LARGE",
+      `Markdown 内容超过 ${MARKDOWN_LIMITS.maxBytes} 字节大小上限`,
+    );
   }
-  await acquireRenderSlot();
-  try {
-    return await renderMarkdownInternal(source);
-  } finally {
-    releaseRenderSlot();
-  }
+  return renderLimiter.run(() => renderMarkdownInternal(source));
 }
 
 /**
