@@ -77,10 +77,10 @@
 |---|---|
 | `pnpm typecheck` | 通过 |
 | `pnpm lint` | 通过（含新增测试文件） |
-| `pnpm test` | 6 个文件、52 项通过；`auth-hardening.test.ts` 22 项 |
+| `pnpm test` | 7 个文件、55 项通过；`auth-hardening.test.ts` 22 项、`csrf-origin.test.ts` 3 项 |
 | `pnpm exec vitest ... tests/integration/auth.test.ts` | 21 项通过（应用账户 + 迁移账户 CLI） |
 | 全量 `pnpm test:integration`（超级用户 URL） | 43 项中 42 项通过；唯一失败为 `readyz` 错误密码用例——本机 PostgreSQL 为 `trust`，错误口令仍返回 200，CI 使用 `scram` 覆盖，非代码回归 |
-| `pnpm exec playwright test e2e/auth.spec.ts` | 12 项通过（19.7s），截图显示 p=3、1 用户/0 内容 |
+| `pnpm exec playwright test e2e/auth.spec.ts` | 16 项通过（17.0s），截图显示 p=3、1 用户/0 内容 |
 | `pnpm build` | 通过（standalone，middleware 34.2 kB） |
 | `pnpm admin:build` | 通过，`dist-admin/admin-cli.cjs` 10.1 kB |
 | 生产 Cookie 响应头 | `/login` 返回 `__Host-synapseai_csrf=...; Path=/; Max-Age=43200; Secure; HttpOnly; SameSite=lax` |
