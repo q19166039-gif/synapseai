@@ -213,6 +213,7 @@ test("修改密码后其他设备会话失效，当前会话保持", async ({ pa
 test("移动端与深色主题布局", async ({ browser }) => {
   const ctx = await browser.newContext({ viewport: { width: 390, height: 844 } });
   const page = await ctx.newPage();
+  await clearRateLimit(ADMIN_EMAIL);
   await login(page, ADMIN_EMAIL, CHANGED_PASSWORD);
   await expect(page).toHaveURL(/\/admin$/);
   await page.getByRole("button", { name: /切换到深色主题/ }).first().click();
