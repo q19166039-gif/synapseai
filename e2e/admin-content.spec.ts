@@ -276,11 +276,91 @@ test("版本冲突时保留旧草稿并提供人工合并入口", async ({ page 
     page.once("dialog", (dialog) => dialog.dismiss());
     await page.evaluate(() => window.history.back());
     await expect(page).toHaveURL(new RegExp(`/admin/posts/${postId}$`), { timeout: 10_000 });
-    await expect(page.getByText(/检测到基于旧版本的未保存草稿/)).toBeVisible();
+    await expect(page.getByText(/检测到 .*基于旧版本的未保存草稿/)).toBeVisible();
     await expect(textarea).toHaveValue("服务器新版本正文");
-    await page.getByText("查看冲突草稿").click();
+    await page.getByText(/查看冲突草稿 1/).click();
     await expect(page.getByText("冲突草稿：这是旧版本未保存正文。")).toBeVisible();
-    await expect(page.getByRole("button", { name: "复制草稿" })).toBeVisible();
+    await expect(page.getByRole("button", { name: /复制草稿 1/ })).toBeVisible();
+  } finally {
+    await db.query("update posts set content=$1, updated_at=now() where id=$2", [originalContent, postId]).catch(() => {});
+    await db.end().catch(() => {});
+  }
+});
+
+
+test("连续两次版本冲突不会覆盖上一份未处理草稿", async ({ page }) => {
+  await login(page);
+  await page.goto("/admin/posts");
+  const firstLink = page.locator('table tbody tr a[href^="/admin/posts/"]').first();
+  await expect(firstLink).toBeVisible();
+  await firstLink.click();
+  await expect(page).toHaveURL(/\/admin\/posts\/[0-9a-f-]{36}$/);
+  const postId = page.url().split("/").pop() ?? "";
+  const textarea = page.locator('textarea[aria-label="Markdown 源码"]');
+  const originalContent = await textarea.inputValue();
+  const draftKey = `synapse-admin-draft:${postId}`;
+  const dbUrl = process.env.DATABASE_URL;
+  if (!dbUrl) throw new Error("E2E 需要 DATABASE_URL");
+  const db = new Client({ connectionString: dbUrl });
+  await db.connect();
+  try {
+    await textarea.fill("第一份冲突草稿：不能被第二次冲突覆盖。");
+    await page.waitForFunction((key) => window.sessionStorage.getItem(key), draftKey);
+    await db.query("update posts set content=$1, updated_at=now() where id=$2", ["服务器版本二", postId]);
+    page.once("dialog", (dialog) => dialog.dismiss());
+    await page.evaluate(() => window.history.back());
+    await expect(page).toHaveURL(new RegExp(`/admin/posts/${postId}$`), { timeout: 10_000 });
+    await expect(page.getByText(/检测到 .*基于旧版本的未保存草稿/)).toBeVisible();
+
+    await textarea.fill("第二份冲突草稿：服务器又更新了一次。");
+    await page.waitForFunction((key) => window.sessionStorage.getItem(key), draftKey);
+    await db.query("update posts set content=$1, updated_at=now() where id=$2", ["服务器版本三", postId]);
+    page.once("dialog", (dialog) => dialog.dismiss());
+    await page.evaluate(() => window.history.back());
+    await expect(page).toHaveURL(new RegExp(`/admin/posts/${postId}$`), { timeout: 10_000 });
+    await expect(page.getByText(/检测到 2 份基于旧版本的未保存草稿/)).toBeVisible();
+    await page.getByText(/查看冲突草稿 1/).click();
+    await expect(page.getByText("第一份冲突草稿：不能被第二次冲突覆盖。")).toBeVisible();
+    await page.getByText(/查看冲突草稿 2/).click();
+    await expect(page.getByText("第二份冲突草稿：服务器又更新了一次。")).toBeVisible();
+  } finally {
+    await db.query("update posts set content=$1, updated_at=now() where id=$2", [originalContent, postId]).catch(() => {});
+    await db.end().catch(() => {});
+  }
+});
+
+test("sessionStorage 不可用时取消后退仍保留草稿", async ({ page }) => {
+  await page.addInitScript(() => {
+    Object.defineProperty(Storage.prototype, "setItem", {
+      configurable: true,
+      value() {
+        throw new DOMException("QuotaExceededError", "QuotaExceededError");
+      },
+    });
+  });
+  await login(page);
+  await page.goto("/admin/posts");
+  const firstLink = page.locator('table tbody tr a[href^="/admin/posts/"]').first();
+  await expect(firstLink).toBeVisible();
+  await firstLink.click();
+  await expect(page).toHaveURL(/\/admin\/posts\/[0-9a-f-]{36}$/);
+  const postId = page.url().split("/").pop() ?? "";
+  const textarea = page.locator('textarea[aria-label="Markdown 源码"]');
+  const originalContent = await textarea.inputValue();
+  const dbUrl = process.env.DATABASE_URL;
+  if (!dbUrl) throw new Error("E2E 需要 DATABASE_URL");
+  const db = new Client({ connectionString: dbUrl });
+  await db.connect();
+  try {
+    await textarea.fill("存储失败兜底草稿：window.name 必须保住我。");
+    await page.waitForFunction(() => window.name.includes("存储失败兜底草稿"), undefined, { timeout: 10_000 });
+    await db.query("update posts set content=$1, updated_at=now() where id=$2", ["服务器版本四", postId]);
+    page.once("dialog", (dialog) => dialog.dismiss());
+    await page.evaluate(() => window.history.back());
+    await expect(page).toHaveURL(new RegExp(`/admin/posts/${postId}$`), { timeout: 10_000 });
+    await expect(page.getByText(/检测到 .*基于旧版本的未保存草稿/)).toBeVisible();
+    await page.getByText(/查看冲突草稿 1/).click();
+    await expect(page.getByText("存储失败兜底草稿：window.name 必须保住我。")).toBeVisible();
   } finally {
     await db.query("update posts set content=$1, updated_at=now() where id=$2", [originalContent, postId]).catch(() => {});
     await db.end().catch(() => {});

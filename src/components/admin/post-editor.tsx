@@ -16,6 +16,8 @@ import {
 import { useCallback, useEffect, useRef, useState, type KeyboardEvent as ReactKeyboardEvent } from "react";
 import type { PostStatus } from "@/generated/prisma/enums";
 import { formatAdminTime } from "@/lib/admin-format";
+import { readDraft, removeDraft, writeDraft } from "@/lib/admin-draft-storage";
+import { isAdminNavigationRestoring } from "@/components/admin/navigation-guard";
 import { cn } from "@/lib/utils";
 import { PostStatusBadge } from "@/components/admin/content-ui";
 import { PostMetadataFields } from "@/components/admin/post-editor-fields";
@@ -152,8 +154,8 @@ export function PostEditor({
   const draftLoadedRef = useRef(false);
   const [navigationLocked, setNavigationLocked] = useState(false);
   const [draftRestored, setDraftRestored] = useState(false);
-  const [conflictDraft, setConflictDraft] = useState<DraftSnapshot | null>(null);
-  const [conflictCopied, setConflictCopied] = useState(false);
+  const [conflictDrafts, setConflictDrafts] = useState<DraftSnapshot[]>([]);
+  const [conflictCopied, setConflictCopied] = useState<number | null>(null);
 
   const markDirty = useCallback(() => {
     if (navigationLockedRef.current) return;
@@ -239,8 +241,8 @@ export function PostEditor({
           router.replace(`/admin/posts/${result.id ?? postId}`);
         }
         try {
-          window.sessionStorage.removeItem(`synapse-admin-draft:${result.id ?? postId ?? "new"}`);
-          window.sessionStorage.removeItem("synapse-admin-draft:new");
+          removeDraft(`synapse-admin-draft:${result.id ?? postId ?? "new"}`);
+          removeDraft("synapse-admin-draft:new");
         } catch {
           // ignore storage failures
         }
@@ -281,7 +283,7 @@ export function PostEditor({
 
   useEffect(() => {
     const handler = (event: BeforeUnloadEvent) => {
-      if (!dirtyRef.current) return;
+      if (!dirtyRef.current || isAdminNavigationRestoring()) return;
       event.preventDefault();
       event.returnValue = "";
     };
@@ -300,9 +302,12 @@ export function PostEditor({
     if (draftLoadedRef.current) return;
     draftLoadedRef.current = true;
     try {
-      const conflictRaw = window.sessionStorage.getItem(conflictKey);
-      if (conflictRaw) setConflictDraft(JSON.parse(conflictRaw) as DraftSnapshot);
-      const raw = window.sessionStorage.getItem(draftKey);
+      const conflictRaw = readDraft(conflictKey);
+      if (conflictRaw) {
+        const parsed = JSON.parse(conflictRaw) as DraftSnapshot[] | DraftSnapshot;
+        setConflictDrafts(Array.isArray(parsed) ? parsed : [parsed]);
+      }
+      const raw = readDraft(draftKey);
       if (!raw) return;
       const draft = JSON.parse(raw) as {
         title?: string;
@@ -317,9 +322,20 @@ export function PostEditor({
       if (postId && updatedAt && draft.baseUpdatedAt && draft.baseUpdatedAt !== updatedAt) {
         // 服务器已有更新版本。不要自动覆盖，也不要把冲突稿降级成普通草稿；
         // 保留独立冲突快照，用户可查看、复制后人工合并。
-        window.sessionStorage.setItem(conflictKey, raw);
-        window.sessionStorage.removeItem(draftKey);
-        setConflictDraft(draft);
+        const existingRaw = readDraft(conflictKey);
+        let existing: DraftSnapshot[] = [];
+        try {
+          const parsed = existingRaw ? (JSON.parse(existingRaw) as DraftSnapshot[] | DraftSnapshot) : [];
+          existing = Array.isArray(parsed) ? parsed : [parsed];
+        } catch {
+          existing = [];
+        }
+        const merged = existing.some((item) => item.content === draft.content && item.title === draft.title)
+          ? existing
+          : [...existing, draft];
+        writeDraft(conflictKey, JSON.stringify(merged));
+        removeDraft(draftKey);
+        setConflictDrafts(merged);
         return;
       }
       if (
@@ -353,7 +369,7 @@ export function PostEditor({
   useEffect(() => {
     if (!dirty || navigationLocked) return;
     try {
-      window.sessionStorage.setItem(
+      writeDraft(
         draftKey,
         JSON.stringify({
           title,
@@ -592,24 +608,22 @@ export function PostEditor({
     void persist("archive");
   };
 
-  const copyConflictDraft = async () => {
-    if (!conflictDraft) return;
+  const copyConflictDraft = async (index: number) => {
+    const draft = conflictDrafts[index];
+    if (!draft) return;
     try {
-      await navigator.clipboard.writeText(conflictDraft.content ?? "");
-      setConflictCopied(true);
+      await navigator.clipboard.writeText(JSON.stringify(draft, null, 2));
+      setConflictCopied(index);
     } catch {
       setError("复制失败，请在“查看冲突草稿”中手动复制。");
     }
   };
 
-  const discardConflictDraft = () => {
-    try {
-      window.sessionStorage.removeItem(conflictKey);
-    } catch {
-      // ignore storage failures
-    }
-    setConflictDraft(null);
-    setConflictCopied(false);
+  const discardConflictDrafts = () => {
+    if (!window.confirm("确定丢弃全部冲突草稿？此操作不可恢复。")) return;
+    removeDraft(conflictKey);
+    setConflictDrafts([]);
+    setConflictCopied(null);
   };
 
   return (
@@ -720,24 +734,36 @@ export function PostEditor({
         ) : null}
       </header>
 
-      {conflictDraft ? (
+      {conflictDrafts.length > 0 ? (
         <div role="alert" className="rounded-lg border border-amber-300/80 bg-amber-50 px-3 py-3 text-xs text-amber-900 dark:border-amber-800/60 dark:bg-amber-950/30 dark:text-amber-100">
           <div className="flex items-start gap-2">
             <TriangleAlert className="mt-0.5 h-4 w-4 shrink-0" aria-hidden />
             <div className="min-w-0 flex-1 space-y-2">
-              <p className="font-medium">检测到基于旧版本的未保存草稿。服务器已有更新，未自动恢复，避免覆盖新内容。</p>
-              <details className="rounded-md border border-amber-300/60 bg-[color:var(--card)]/70 p-2">
-                <summary className="cursor-pointer select-none">查看冲突草稿</summary>
-                <pre className="mt-2 max-h-48 overflow-auto whitespace-pre-wrap break-words text-[11px] text-[color:var(--foreground)]">{conflictDraft.content}</pre>
-              </details>
-              <div className="flex flex-wrap gap-2">
-                <Button type="button" size="sm" variant="outline" className="h-8 text-[11px]" onClick={() => void copyConflictDraft()}>
-                  {conflictCopied ? "已复制" : "复制草稿"}
-                </Button>
-                <Button type="button" size="sm" variant="ghost" className="h-8 text-[11px]" onClick={discardConflictDraft}>
-                  丢弃冲突草稿
-                </Button>
-              </div>
+              <p className="font-medium">
+                检测到 {conflictDrafts.length} 份基于旧版本的未保存草稿。服务器已有更新，未自动恢复，避免覆盖新内容。
+              </p>
+              {conflictDrafts.map((draft, index) => (
+                <details key={`${index}-${draft.baseUpdatedAt ?? "unknown"}`} className="rounded-md border border-amber-300/60 bg-[color:var(--card)]/70 p-2">
+                  <summary className="cursor-pointer select-none">
+                    查看冲突草稿 {index + 1}：{draft.title || "未命名"}
+                  </summary>
+                  <pre className="mt-2 max-h-48 overflow-auto whitespace-pre-wrap break-words text-[11px] text-[color:var(--foreground)]">
+                    {JSON.stringify(draft, null, 2)}
+                  </pre>
+                  <Button
+                    type="button"
+                    size="sm"
+                    variant="outline"
+                    className="mt-2 h-8 text-[11px]"
+                    onClick={() => void copyConflictDraft(index)}
+                  >
+                    {conflictCopied === index ? "已复制" : `复制草稿 ${index + 1}`}
+                  </Button>
+                </details>
+              ))}
+              <Button type="button" size="sm" variant="ghost" className="h-8 text-[11px]" onClick={discardConflictDrafts}>
+                丢弃全部冲突草稿
+              </Button>
             </div>
           </div>
         </div>
