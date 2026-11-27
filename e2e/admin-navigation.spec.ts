@@ -283,3 +283,40 @@ test("pushState 失败时保留编辑器实例并显式告警，不刷新离开"
   expect(confirmCount).toBe(1);
   await expect(page.getByTestId("post-editor")).toHaveAttribute("data-pathname", editorPath);
 });
+
+test("确认站内离开后，未完成跳转前的刷新仍触发原生保护", async ({ page }) => {
+  await login(page);
+  const postId = await openFirstPost(page);
+  const textarea = page.locator('textarea[aria-label="Markdown 源码"]');
+  const unique = `确认离开后刷新仍须保护 ${suffix}`;
+  await textarea.fill(unique);
+
+  let confirmCount = 0;
+  let beforeUnloadCount = 0;
+  page.on("dialog", async (dialog) => {
+    if (dialog.type() === "confirm") {
+      confirmCount += 1;
+      await dialog.accept();
+    } else if (dialog.type() === "beforeunload") {
+      beforeUnloadCount += 1;
+      await dialog.dismiss();
+    } else {
+      await dialog.dismiss();
+    }
+  });
+
+  // 延迟目标路由响应，让编辑器仍挂载；随后触发无关刷新。
+  await page.route("**/admin/tags**", async (route) => {
+    await new Promise((resolve) => setTimeout(resolve, 8_000));
+    await route.continue();
+  });
+  await page.getByRole("link", { name: "标签管理" }).click();
+  await expect.poll(() => confirmCount, { timeout: 10_000 }).toBe(1);
+  await page.waitForTimeout(100);
+  await page.evaluate(() => window.location.reload()).catch(() => undefined);
+
+  await expect.poll(() => beforeUnloadCount, { timeout: 10_000 }).toBe(1);
+  await expect(textarea).toHaveValue(unique);
+  await expect(page.getByTestId("post-editor")).toBeAttached();
+  expect(postId).toMatch(/[0-9a-f-]{36}/);
+});

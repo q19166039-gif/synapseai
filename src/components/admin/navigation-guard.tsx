@@ -16,7 +16,8 @@ export function setAdminLeaveGuard(guard: LeaveGuard | null): void {
 export function authorizeAdminLeave(): void {
   leaveAuthorized = true;
   if (leaveAuthorizationTimer !== null) window.clearTimeout(leaveAuthorizationTimer);
-  // 一次性授权只覆盖紧随其后的导航；没有发生卸载时自动失效。
+  // 仅原生表单提交使用：授权必须在同一次导航的 beforeunload 中被消费，
+  // 若导航没有发生则短时失效。SPA 链接与 popstate 不设置授权。
   leaveAuthorizationTimer = window.setTimeout(() => {
     leaveAuthorized = false;
     leaveAuthorizationTimer = null;
@@ -55,7 +56,6 @@ export function AdminNavigationGuard(): null {
       // 历史遍历已经提交；只有在用户确认离开后才能放行给 Next。
       // 取消时必须在捕获阶段阻断 Next 的 popstate 处理。
       if (window.confirm("有未保存的更改，离开会丢失。确定离开？")) {
-        authorizeAdminLeave();
         return;
       }
 

@@ -457,10 +457,7 @@ export function PostEditor({
       const url = new URL(anchor.href, window.location.href);
       if (url.origin !== window.location.origin) return;
       if (url.pathname === window.location.pathname && url.search === window.location.search) return;
-      if (confirmLeave()) {
-        authorizeAdminLeave();
-        return;
-      }
+      if (confirmLeave()) return;
       event.preventDefault();
       event.stopPropagation();
     };
@@ -468,6 +465,8 @@ export function PostEditor({
     const handleFormSubmit = (event: SubmitEvent) => {
       if (event.defaultPrevented) return;
       if (confirmLeave()) {
+        // 只有真正继续原生提交时才需要抑制同一次导航的 beforeunload。
+        // Next Server Action 会在冒泡阶段 preventDefault，届时立即撤销授权。
         authorizeAdminLeave();
         return;
       }
@@ -475,11 +474,17 @@ export function PostEditor({
       event.stopPropagation();
     };
 
+    const clearPreventedFormAuthorization = (event: SubmitEvent) => {
+      if (event.defaultPrevented) clearAdminLeaveAuthorization();
+    };
+
     document.addEventListener("click", handleLinkClick, true);
     document.addEventListener("submit", handleFormSubmit, true);
+    document.addEventListener("submit", clearPreventedFormAuthorization);
     return () => {
       document.removeEventListener("click", handleLinkClick, true);
       document.removeEventListener("submit", handleFormSubmit, true);
+      document.removeEventListener("submit", clearPreventedFormAuthorization);
     };
   }, [dirty]);
 
