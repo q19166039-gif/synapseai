@@ -130,6 +130,11 @@ jobs:
           DATABASE_URL="$MIGRATION_DATABASE_URL" ADMIN_PASSWORD_FILE=/tmp/e2e-admin-pass \
             pnpm admin:cli init --email admin@e2e.local
           rm -f /tmp/e2e-admin-pass
+      - name: 初始化公开知识库 E2E 数据
+        run: |
+          set -euo pipefail
+          # E2E seed 只允许写入 test 库；使用应用账户做 DML，不引入迁移账户 DDL。
+          DATABASE_URL="$DATABASE_URL" pnpm db:seed:e2e
       - run: pnpm exec playwright install --with-deps chromium
       - run: pnpm build
       - run: pnpm test:e2e
@@ -138,6 +143,12 @@ jobs:
         with:
           name: p1-04-screenshots
           path: docs/p1-04/screenshots/
+          retention-days: 30
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        if: always()
+        with:
+          name: p1-05-07-screenshots
+          path: docs/p1-05-07/screenshots/
           retention-days: 30
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         if: failure()

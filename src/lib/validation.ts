@@ -73,3 +73,19 @@ export function validate<T>(schema: z.ZodType<T>, input: unknown): ValidationRes
   if (result.success) return { ok: true, data: result.data };
   return { ok: false, issues: formatIssues(result.error) };
 }
+
+
+/** 公开搜索：关键词是普通文本，不解释为 SQL / HTML；长度上限防止超长扫描。 */
+export const publicSearchQuerySchema = z.object({
+  q: z.string().trim().max(80, "搜索关键词最长 80 字符").default(""),
+  page: z.coerce.number().int().min(1).max(10_000).default(1),
+  pageSize: z.coerce.number().int().min(1).max(20).default(10),
+});
+
+export type PublicSearchQuery = z.infer<typeof publicSearchQuerySchema>;
+
+/** 公开分类/标签列表分页：只接受 page/pageSize，不接受任意筛选字段。 */
+export const publicListQuerySchema = z.object({
+  page: z.coerce.number().int().min(1).max(10_000).default(1),
+  pageSize: z.coerce.number().int().min(1).max(20).default(10),
+});

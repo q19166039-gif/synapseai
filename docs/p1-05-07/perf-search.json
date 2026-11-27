@@ -1,0 +1,230 @@
+{
+  "startedAt": "2026-11-27T05:27:39.074Z",
+  "finishedAt": "2026-11-27T05:27:43.659Z",
+  "runsPerQuery": 5,
+  "note": "仅隔离测试库；每组数据独立写入并在结束后清理。耗时包含 Prisma 查询与数据库执行。",
+  "results": [
+    {
+      "posts": 1000,
+      "database": "synapseai_test",
+      "stats": [
+        {
+          "label": "search 第1页（标题命中，10条/页）",
+          "valid": true,
+          "total": 1000,
+          "samplesMs": [
+            22.96,
+            29.54,
+            22.85,
+            21.02,
+            31.66
+          ],
+          "medianMs": 22.96,
+          "p95Ms": 31.66,
+          "maxMs": 31.66
+        },
+        {
+          "label": "search 第50页（深分页，10条/页）",
+          "valid": true,
+          "total": 1000,
+          "samplesMs": [
+            25.54,
+            20.15,
+            19.76,
+            19.64,
+            19.02
+          ],
+          "medianMs": 19.76,
+          "p95Ms": 25.54,
+          "maxMs": 25.54
+        },
+        {
+          "label": "list 第1页（公开文章列表，10条/页）",
+          "valid": true,
+          "total": 1002,
+          "samplesMs": [
+            6.68,
+            6.42,
+            6.74,
+            6.65,
+            6.2
+          ],
+          "medianMs": 6.65,
+          "p95Ms": 6.74,
+          "maxMs": 6.74
+        },
+        {
+          "label": "detail 公开文章详情",
+          "valid": true,
+          "total": null,
+          "samplesMs": [
+            4.83,
+            3.5,
+            3.44,
+            3.23,
+            3.19
+          ],
+          "medianMs": 3.44,
+          "p95Ms": 4.83,
+          "maxMs": 4.83
+        },
+        {
+          "label": "category 公开分类详情",
+          "valid": true,
+          "total": 1000,
+          "samplesMs": [
+            2.88,
+            2.6,
+            2.69,
+            2.62,
+            2.58
+          ],
+          "medianMs": 2.62,
+          "p95Ms": 2.88,
+          "maxMs": 2.88
+        },
+        {
+          "label": "tag 公开标签详情",
+          "valid": true,
+          "total": 1000,
+          "samplesMs": [
+            3.97,
+            3.73,
+            3.8,
+            4,
+            3.85
+          ],
+          "medianMs": 3.85,
+          "p95Ms": 4,
+          "maxMs": 4
+        },
+        {
+          "label": "tags 公开标签列表",
+          "valid": true,
+          "total": 1000,
+          "samplesMs": [
+            5.64,
+            5.49,
+            7.53,
+            5.71,
+            5.61
+          ],
+          "medianMs": 5.64,
+          "p95Ms": 7.53,
+          "maxMs": 7.53
+        }
+      ]
+    },
+    {
+      "posts": 10000,
+      "database": "synapseai_test",
+      "stats": [
+        {
+          "label": "search 第1页（标题命中，10条/页）",
+          "valid": true,
+          "total": 10000,
+          "samplesMs": [
+            158.07,
+            161.81,
+            160.13,
+            208.73,
+            173.91
+          ],
+          "medianMs": 161.81,
+          "p95Ms": 208.73,
+          "maxMs": 208.73
+        },
+        {
+          "label": "search 第50页（深分页，10条/页）",
+          "valid": true,
+          "total": 10000,
+          "samplesMs": [
+            154.49,
+            153.07,
+            153.35,
+            152.82,
+            151.36
+          ],
+          "medianMs": 153.07,
+          "p95Ms": 154.49,
+          "maxMs": 154.49
+        },
+        {
+          "label": "list 第1页（公开文章列表，10条/页）",
+          "valid": true,
+          "total": 10002,
+          "samplesMs": [
+            23.88,
+            23.7,
+            23.81,
+            23.36,
+            24.17
+          ],
+          "medianMs": 23.81,
+          "p95Ms": 24.17,
+          "maxMs": 24.17
+        },
+        {
+          "label": "detail 公开文章详情",
+          "valid": true,
+          "total": null,
+          "samplesMs": [
+            2.56,
+            2.79,
+            2.87,
+            2.77,
+            3.84
+          ],
+          "medianMs": 2.79,
+          "p95Ms": 3.84,
+          "maxMs": 3.84
+        },
+        {
+          "label": "category 公开分类详情",
+          "valid": true,
+          "total": 10000,
+          "samplesMs": [
+            10.33,
+            9.84,
+            9.1,
+            10.4,
+            9.86
+          ],
+          "medianMs": 9.86,
+          "p95Ms": 10.4,
+          "maxMs": 10.4
+        },
+        {
+          "label": "tag 公开标签详情",
+          "valid": true,
+          "total": 10000,
+          "samplesMs": [
+            24.42,
+            24.96,
+            24.46,
+            23.82,
+            24.6
+          ],
+          "medianMs": 24.46,
+          "p95Ms": 24.96,
+          "maxMs": 24.96
+        },
+        {
+          "label": "tags 公开标签列表",
+          "valid": true,
+          "total": 10000,
+          "samplesMs": [
+            30.62,
+            31.36,
+            31.04,
+            31.23,
+            31.75
+          ],
+          "medianMs": 31.23,
+          "p95Ms": 31.75,
+          "maxMs": 31.75
+        }
+      ]
+    }
+  ]
+}

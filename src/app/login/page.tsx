@@ -19,7 +19,7 @@ export default async function LoginPage({
   const csrfToken = await getCsrfToken();
 
   return (
-    <div className="mx-auto max-w-md py-14">
+    <div className="mx-auto max-w-md px-4 py-14">
       <div className="rounded-2xl border border-[color:var(--border)] bg-[color:var(--card)] p-7 shadow-sm">
         <p className="text-xs font-medium uppercase tracking-widest text-[color:var(--muted)]">Admin</p>
         <h1 className="mt-2 text-2xl font-semibold tracking-tight">管理员登录</h1>

@@ -238,3 +238,244 @@ export async function listCategories() {
     orderBy: [{ sortOrder: "asc" }, { name: "asc" }],
   });
 }
+
+
+export interface PublicCategory {
+  id: string;
+  slug: string;
+  name: string;
+  description: string | null;
+  sortOrder: number;
+  count: number;
+}
+
+export interface PublicTag {
+  id: string;
+  slug: string;
+  name: string;
+  count: number;
+}
+
+export interface SearchPostItem extends PublicPostListItem {
+  excerpt: string;
+  rank: number;
+}
+
+export interface SearchPage {
+  items: SearchPostItem[];
+  page: number;
+  pageSize: number;
+  total: number;
+  pageCount: number;
+}
+
+export interface SearchInput {
+  query: string;
+  page: number;
+  pageSize: number;
+}
+
+function publicPostWhere(now: Date) {
+  return {
+    status: PostStatus.PUBLISHED,
+    publishedAt: { lte: now },
+  } as const;
+}
+
+/**
+ * 公开分类：只返回至少有一篇“已发布且已到发布时间”文章的分类。
+ * 计数与列表在同一事务快照中读取；草稿/归档永远不会参与公开计数。
+ */
+export async function listPublicCategories(now = new Date()): Promise<PublicCategory[]> {
+  const prisma = getPrisma();
+  const [categories, counts] = await prisma.$transaction(
+    [
+      prisma.category.findMany({
+        select: { id: true, slug: true, name: true, description: true, sortOrder: true },
+        orderBy: [{ sortOrder: "asc" }, { name: "asc" }],
+      }),
+      prisma.post.groupBy({
+        by: ["categoryId"],
+        where: { ...publicPostWhere(now), categoryId: { not: null } },
+        _count: { _all: true },
+        orderBy: { categoryId: "asc" },
+      }),
+    ],
+    { isolationLevel: Prisma.TransactionIsolationLevel.RepeatableRead },
+  );
+
+  const countMap = new Map(counts.map((row) => [row.categoryId, row._count && typeof row._count === "object" ? (row._count._all ?? 0) : 0]));
+  return categories
+    .map((category) => ({ ...category, count: countMap.get(category.id) ?? 0 }))
+    .filter((category) => category.count > 0);
+}
+
+export async function getPublicCategoryBySlug(slug: string, now = new Date()): Promise<PublicCategory | null> {
+  const prisma = getPrisma();
+  const category = await prisma.category.findUnique({
+    where: { slug },
+    select: { id: true, slug: true, name: true, description: true, sortOrder: true },
+  });
+  if (!category) return null;
+  const count = await prisma.post.count({
+    where: { ...publicPostWhere(now), categoryId: category.id },
+  });
+  return count > 0 ? { ...category, count } : null;
+}
+
+/** 公开标签：只返回至少有一篇公开文章的标签，计数不含草稿/归档。 */
+export async function listPublicTags(now = new Date()): Promise<PublicTag[]> {
+  const prisma = getPrisma();
+  const [tags, counts] = await prisma.$transaction(
+    [
+      prisma.tag.findMany({ select: { id: true, slug: true, name: true }, orderBy: [{ name: "asc" }] }),
+      prisma.postTag.groupBy({
+        by: ["tagId"],
+        where: { post: publicPostWhere(now) },
+        _count: { _all: true },
+        orderBy: { tagId: "asc" },
+      }),
+    ],
+    { isolationLevel: Prisma.TransactionIsolationLevel.RepeatableRead },
+  );
+  const countMap = new Map(counts.map((row) => [row.tagId, row._count && typeof row._count === "object" ? (row._count._all ?? 0) : 0]));
+  return tags
+    .map((tag) => ({ ...tag, count: countMap.get(tag.id) ?? 0 }))
+    .filter((tag) => tag.count > 0);
+}
+
+export async function getPublicTagBySlug(slug: string, now = new Date()): Promise<PublicTag | null> {
+  const prisma = getPrisma();
+  const tag = await prisma.tag.findUnique({
+    where: { slug },
+    select: { id: true, slug: true, name: true },
+  });
+  if (!tag) return null;
+  const count = await prisma.postTag.count({ where: { tagId: tag.id, post: publicPostWhere(now) } });
+  return count > 0 ? { ...tag, count } : null;
+}
+
+/**
+ * 中文搜索：PostgreSQL 子串匹配，不引入独立搜索服务。
+ * 使用参数化 SQL（Prisma.sql），关键词只作为参数，不拼接；排序权重：
+ * 标题 > 分类/标签 > 摘要 > 正文。分页在数据库侧完成，避免把全量结果读进内存。
+ */
+export async function searchPublishedPosts(input: SearchInput): Promise<SearchPage> {
+  const prisma = getPrisma();
+  const query = input.query.trim();
+  if (!query) {
+    return { items: [], page: input.page, pageSize: input.pageSize, total: 0, pageCount: 0 };
+  }
+
+  const offset = (input.page - 1) * input.pageSize;
+  const rows = await prisma.$queryRaw<SearchPostItem[]>(Prisma.sql`
+    WITH public_posts AS (
+      SELECT
+        p.id,
+        p.slug,
+        p.title,
+        p.summary,
+        p.content,
+        p.status::text AS status,
+        p.is_pinned,
+        p.published_at,
+        p.created_at,
+        p.updated_at,
+        p.cover_image,
+        c.slug AS category_slug,
+        c.name AS category_name,
+        CASE
+          WHEN strpos(lower(p.title), lower(${query})) > 0 THEN 400
+          WHEN EXISTS (
+            SELECT 1 FROM post_tags pt
+            JOIN tags t ON t.id = pt.tag_id
+            WHERE pt.post_id = p.id
+              AND (strpos(lower(t.name), lower(${query})) > 0 OR strpos(lower(t.slug), lower(${query})) > 0)
+          ) THEN 300
+          WHEN strpos(lower(coalesce(c.name, '')), lower(${query})) > 0
+            OR strpos(lower(coalesce(c.slug, '')), lower(${query})) > 0 THEN 300
+          WHEN strpos(lower(coalesce(p.summary, '')), lower(${query})) > 0 THEN 200
+          WHEN strpos(lower(p.content), lower(${query})) > 0 THEN 100
+          ELSE 0
+        END AS rank
+      FROM posts p
+      LEFT JOIN categories c ON c.id = p.category_id
+      WHERE p.status = 'PUBLISHED'
+        AND p.published_at <= now()
+    )
+    SELECT
+      id, slug, title, summary, status, is_pinned, published_at, created_at, updated_at,
+      cover_image, category_slug, category_name,
+      CASE
+        WHEN strpos(lower(content), lower(${query})) > 0 THEN
+          left(content, 600)
+        ELSE coalesce(summary, '')
+      END AS excerpt,
+      rank
+    FROM public_posts
+    WHERE rank > 0
+    ORDER BY rank DESC, is_pinned DESC, published_at DESC, created_at DESC, id ASC
+    LIMIT ${input.pageSize} OFFSET ${offset}
+  `) as unknown as Array<Record<string, unknown>>;
+
+  const countRows = await prisma.$queryRaw<Array<{ total: number }>>(Prisma.sql`
+    WITH public_posts AS (
+      SELECT p.id, p.title, p.summary, p.content, c.slug AS category_slug, c.name AS category_name
+      FROM posts p
+      LEFT JOIN categories c ON c.id = p.category_id
+      WHERE p.status = 'PUBLISHED'
+        AND p.published_at <= now()
+    )
+    SELECT count(*)::int AS total
+    FROM public_posts p
+    WHERE strpos(lower(p.title), lower(${query})) > 0
+      OR strpos(lower(coalesce(p.summary, '')), lower(${query})) > 0
+      OR strpos(lower(p.content), lower(${query})) > 0
+      OR strpos(lower(coalesce(p.category_name, '')), lower(${query})) > 0
+      OR strpos(lower(coalesce(p.category_slug, '')), lower(${query})) > 0
+      OR EXISTS (
+        SELECT 1 FROM post_tags pt JOIN tags t ON t.id = pt.tag_id
+        WHERE pt.post_id = p.id
+          AND (strpos(lower(t.name), lower(${query})) > 0 OR strpos(lower(t.slug), lower(${query})) > 0)
+      )
+  `);
+
+  const total = countRows[0]?.total ?? 0;
+  const items = rows.map((row) => {
+    const categorySlug = row.category_slug as string | null;
+    const categoryName = row.category_name as string | null;
+    return {
+      id: row.id as string,
+      slug: row.slug as string,
+      title: row.title as string,
+      summary: (row.summary as string | null) ?? null,
+      status: row.status as string,
+      isPinned: row.is_pinned as boolean,
+      publishedAt: (row.published_at as Date | null) ?? null,
+      createdAt: row.created_at as Date,
+      updatedAt: row.updated_at as Date,
+      coverImage: (row.cover_image as string | null) ?? null,
+      category: categorySlug && categoryName ? { slug: categorySlug, name: categoryName } : null,
+      excerpt: String(row.excerpt ?? "").replace(/[#*_>`~[\]()!|-]+/g, " ").replace(/\s+/g, " ").trim().slice(0, 240),
+      rank: Number(row.rank ?? 0),
+    } satisfies SearchPostItem;
+  });
+
+  return {
+    items,
+    page: input.page,
+    pageSize: input.pageSize,
+    total,
+    pageCount: total === 0 ? 0 : Math.ceil(total / input.pageSize),
+  };
+}
+
+/** sitemap 用：只取公开文章 slug 与更新时间，不分页读正文。 */
+export async function listPublicSitemapPosts(now = new Date()) {
+  const prisma = getPrisma();
+  return prisma.post.findMany({
+    where: publicPostWhere(now),
+    select: { slug: true, updatedAt: true, publishedAt: true },
+    orderBy: [{ publishedAt: "desc" }, { id: "asc" }],
+  });
+}
