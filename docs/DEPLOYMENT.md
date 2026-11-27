@@ -14,6 +14,21 @@
 - 全部服务 `security_opt: no-new-privileges`，配置 `pids_limit`，caddy 额外 `cap_drop: ALL`
 - `migrator` 是 `profiles: ["tools"]` 的一次性任务，`up` 不会启动它
 
+### 认证与代理信任必需配置（P1-04R A02/A06/A11）
+
+生产 `.env`（600）必须包含以下非默认项，否则 compose 直接拒绝渲染：
+
+| 变量 | 要求 |
+|---|---|
+| `APP_ORIGIN` | 完整公网 Origin，如 `https://blog.synapseai.dpdns.org`；不接受路径或查询，生产必须 https |
+| `SYNAPSE_PROXY_SECRET` | 至少 32 字节随机值（`openssl rand -hex 32`），Caddy 与 app 使用同一值 |
+| `COOKIE_SECURE` | 生产固定 `1`；`deploy.sh` 拒绝 `0` |
+| `TRUST_PROXY_HEADERS` | 生产固定 `1`，只与 `SYNAPSE_PROXY_SECRET` 同时生效 |
+| `MIGRATION_DATABASE_URL` | 迁移账户连接串；运行 CLI 与 `migrate` 必须显式提供，不回退 `DATABASE_URL` |
+
+信任链固定为：Cloudflare → 本机 `cloudflared` → Caddy（仅回环 `127.0.0.1:8000`）→ app。
+Caddy 覆盖 `X-Forwarded-Proto=https`、`X-Forwarded-Host` 并注入共享密钥；应用只有收到匹配密钥时才读取 `CF-Connecting-IP`，客户端自行提交的 XFF/CF 头一律忽略。生产环境不得设置 `SYNAPSE_TEST_MODE=1`，`deploy.sh` 会拒绝。
+
 ## 目录职责（大阪服务器）
 
 | 路径 | 职责 |

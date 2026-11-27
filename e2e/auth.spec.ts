@@ -5,6 +5,8 @@ const ADMIN_EMAIL = "admin@e2e.local";
 const ADMIN_PASSWORD = "Admin-Test-2026x";
 const CHANGED_PASSWORD = "Admin-Changed-2026y";
 const DB_URL = process.env.DATABASE_URL;
+const SESSION_COOKIE = process.env.SYNAPSE_TEST_MODE === "1" ? "synapseai_test_session" : "__Host-synapseai_session";
+const CSRF_COOKIE = process.env.SYNAPSE_TEST_MODE === "1" ? "synapseai_test_csrf" : "__Host-synapseai_csrf";
 
 test.describe.configure({ mode: "serial" });
 
@@ -49,7 +51,7 @@ test("伪造会话 Cookie 被拒绝", async ({ browser }) => {
   const ctx = await browser.newContext();
   await ctx.addCookies([
     {
-      name: "synapseai_session",
+      name: SESSION_COOKIE,
       value: "forged-token-not-in-database",
       url: "http://127.0.0.1:3000",
       httpOnly: true,
@@ -66,11 +68,16 @@ test("伪造会话 Cookie 被拒绝", async ({ browser }) => {
 
 test("正确密码登录成功并渲染真实后台", async ({ page }) => {
   await clearRateLimit(ADMIN_EMAIL);
+  await page.goto("/login");
+  const before = (await page.context().cookies()).find((c) => c.name === CSRF_COOKIE)?.value;
   await login(page);
   await expect(page).toHaveURL(/\/admin$/);
   await expect(page.getByRole("heading", { name: /你好/ })).toBeVisible();
   await expect(page.getByText("安全状态")).toBeVisible();
   await expect(page.getByText("待开发").first()).toBeVisible();
+  const after = (await page.context().cookies()).find((c) => c.name === CSRF_COOKIE)?.value;
+  expect(after).toBeTruthy();
+  expect(after).not.toBe(before);
   await page.screenshot({ path: "docs/p1-04/screenshots/admin-dashboard-desktop.png", fullPage: true });
 });
 
@@ -94,20 +101,40 @@ test("登录失败 5 次后限流", async ({ page }) => {
   await expect(page.locator('p[role="alert"]')).toHaveText("登录尝试过于频繁，请稍后再试");
 });
 
-test("恶意 next 参数不会跳出站外", async ({ page }) => {
-  await clearRateLimit(ADMIN_EMAIL);
-  await page.goto("/login?next=https%3A%2F%2Fevil.example%2Fsteal");
-  await page.getByLabel("邮箱").fill(ADMIN_EMAIL);
-  await page.getByLabel("密码").fill(ADMIN_PASSWORD);
-  await page.getByRole("button", { name: "登录", exact: true }).click();
-  await expect(page).toHaveURL(/\/admin$/);
+test("恶意 next 参数不会跳出站外，且只允许规范化 /admin 子路径", async ({ page }) => {
+  const cases = [
+    "https://evil.example/steal",
+    "/admin/../login",
+    "/%2fadmin",
+    "//evil.example/path",
+    "/administrator/evil",
+  ];
+  for (const next of cases) {
+    await page.context().clearCookies();
+    await clearRateLimit(ADMIN_EMAIL);
+    await page.goto(`/login?next=${encodeURIComponent(next)}`);
+    await page.getByLabel("邮箱").fill(ADMIN_EMAIL);
+    await page.getByLabel("密码").fill(ADMIN_PASSWORD);
+    await page.getByRole("button", { name: "登录", exact: true }).click();
+    await expect(page).toHaveURL(/\/admin$/);
+  }
 });
 
-test("CSRF 字段被篡改时拒绝登录", async ({ page }) => {
+test("CSRF 字段被篡改或畸形 Unicode 时拒绝登录", async ({ page }) => {
   await clearRateLimit(ADMIN_EMAIL);
   await page.goto("/login");
   await page.locator('input[name="csrfToken"]').evaluate((el) => {
     (el as HTMLInputElement).value = "tampered-token";
+  });
+  await page.getByLabel("邮箱").fill(ADMIN_EMAIL);
+  await page.getByLabel("密码").fill(ADMIN_PASSWORD);
+  await page.getByRole("button", { name: "登录", exact: true }).click();
+  await expect(page.locator('p[role="alert"]')).toHaveText("请求校验失败，请刷新页面后重试");
+
+  await page.context().clearCookies();
+  await page.goto("/login");
+  await page.locator('input[name="csrfToken"]').evaluate((el) => {
+    (el as HTMLInputElement).value = "😀\u2028" + "a".repeat(60);
   });
   await page.getByLabel("邮箱").fill(ADMIN_EMAIL);
   await page.getByLabel("密码").fill(ADMIN_PASSWORD);
@@ -133,7 +160,7 @@ test("退出登录后旧会话失效", async ({ page, browser }) => {
   await clearRateLimit(ADMIN_EMAIL);
   await login(page);
   await expect(page).toHaveURL(/\/admin$/);
-  const cookie = (await page.context().cookies()).find((c) => c.name === "synapseai_session");
+  const cookie = (await page.context().cookies()).find((c) => c.name === SESSION_COOKIE);
   expect(cookie).toBeTruthy();
 
   await page.getByRole("button", { name: "退出登录" }).click();

@@ -2,6 +2,7 @@ import Link from "next/link";
 import { FileText, FolderTree, ShieldCheck, Tags, Users } from "lucide-react";
 import { getPrisma } from "@/server/db/client";
 import { requireAdminPage } from "@/server/auth/guard";
+import { PASSWORD_HASH_POLICY } from "@/server/auth/password";
 
 export const dynamic = "force-dynamic";
 export const metadata = { title: "仪表盘" };
@@ -64,7 +65,7 @@ export default async function AdminDashboardPage() {
           <h2 className="text-sm font-semibold">安全状态</h2>
         </div>
         <dl className="mt-3 grid gap-2 text-xs sm:grid-cols-2">
-          <div className="flex justify-between gap-4"><dt className="text-[color:var(--muted)]">密码哈希</dt><dd>scrypt (N=32768, r=8, p=1)</dd></div>
+          <div className="flex justify-between gap-4"><dt className="text-[color:var(--muted)]">密码哈希</dt><dd>scrypt (N={PASSWORD_HASH_POLICY.N}, r={PASSWORD_HASH_POLICY.r}, p={PASSWORD_HASH_POLICY.p})</dd></div>
           <div className="flex justify-between gap-4"><dt className="text-[color:var(--muted)]">会话策略</dt><dd>7 天绝对 / 24 小时空闲</dd></div>
           <div className="flex justify-between gap-4"><dt className="text-[color:var(--muted)]">当前会话到期</dt><dd>{dateFormatter.format(session.expires)}</dd></div>
           <div className="flex justify-between gap-4"><dt className="text-[color:var(--muted)]">权限校验</dt><dd>页面 / Action / API 三层</dd></div>

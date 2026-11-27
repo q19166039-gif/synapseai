@@ -1,146 +1,147 @@
-# P1-04 身份认证与后台管理框架 · 交付报告
+# P1-04R 认证安全收敛整改 · 交付报告
 
-生产基线：`80f375d25b4bb772ea380ab4afad0a233a5d464e`（P1-03 验收通过）。
-认证分支：`feat/p1-04-auth`。认证业务代码未合并、未部署，等待 ChatGPT 独立审查。
+审查对象：ChatGPT 对 PR #12（head `fd296bd46ba6eea24491541a1a1b8fe7792c96f1`）的独立审查结论。
+整改分支：`feat/p1-04-auth`，仍在 PR #12 内提交，不新开业务功能。
+交付边界：**不合并 PR、不部署生产、不创建生产管理员、不开放正式 `/admin`**。
 
-## 1. P1-04A：Tunnel 持久化托管
+本轮整改 head：以 PR #12 页面最新 head 为准（见 PR 描述与 CI 运行链接）。
 
-- PR #11 已合并：`6447caf0538d91e51a6c433f73c695942361f5e7`。
-- systemd unit：`deploy/systemd/cloudflared.service`；安装与回退手册：`deploy/systemd/README.md`。
-- 使用现有 `/usr/local/bin/cloudflared` 与 `/etc/cloudflared/tunnel-token`（root:root 600），Token 只通过 `--token-file` 读取。
-- 大阪实际操作时发现历史遗留的 `synapseai-tunnel.service` 仍为 `active/enabled`，会与 `cloudflared.service` 同时拉起连接器。已执行 `disable --now`，保留 unit 文件但不再启用。
-- 验收结果：
-  - `systemctl is-active cloudflared` = `active`
-  - `systemctl is-enabled cloudflared` = `enabled`
-  - `Restart=always`
-  - 目标连接器进程数 = `1`（`pgrep -fc` 统计）
-  - 公网 `https://blog.synapseai.dpdns.org/` = HTTP 200，正文 12282 字节，标题 `SynapseAI 2.0`
-  - sing-box PID `1252538` 前后不变；`*:2086` 仍由该 PID 监听
-  - Caddy 回源仍为 `127.0.0.1:8000`
-- 未重启宿主机，未修改 DNS、Tunnel ID、回源或 sing-box。
+## 1. 审查结论与处理原则
 
-## 2. 认证架构
+- 认证总体架构保留：Node 内置 scrypt、PostgreSQL 会话、随机令牌 + SHA256 摘要、7 天绝对 / 24 小时空闲、服务端权限守卫、后台布局、管理员 CLI、`0002_auth` 增量迁移。
+- 不接受“生产还没有管理员，所以先合并”的解释；A01–A12 在 PR 合并前完成。
+- 不引入 Redis、OAuth、第三方认证或新的定时任务服务。
+- 关闭 PR 不能替代整改；本报告逐项给出实现、测试和剩余风险。
 
-### 密码
+## 2. A01–A12 逐项结果
 
-- 使用 Node 内置 `scrypt`（RFC 7914），参数 `N=32768, r=8, p=1, dkLen=32, salt=16B`，单次约 32 MiB 内存。
-- 存储格式 `scrypt$N$r$p$salt$hash`，盐与哈希均为 base64url。
-- 选型理由：Argon2id 需要为 `linux/arm64` 提供原生二进制或构建工具链，与现有“Rust-free / 平台无关镜像”约束冲突；scrypt 由 Node 标准库提供，ARM64 与 amd64 行为一致，参数满足 OWASP 对 scrypt 的推荐下限。
-- 密码策略：12–128 位，必须同时包含字母与数字。不存在账户时也执行一次同成本哈希，降低时间侧信道枚举。
-- 校验只接受本项目参数范围，拒绝构造的超大 `N/r/p`，避免拖垮进程。
+| 编号 | 审查要求 | 整改结果 | 主要证据 |
+|---|---|---|---|
+| A01 | 限流计数原子化，禁止先读后写、并发覆盖、唯一约束异常 | `rate-limit.ts` 改为单条 `INSERT ... ON CONFLICT (key_hash) DO UPDATE`，窗口重置、计数、锁定在 PostgreSQL 行锁内一次完成；显式写 `updated_at=now()` | 20 并发失败最终计数 20、锁定生效；窗口恢复；随机邮箱预算 |
+| A02 | 控制进入哈希的并发；全局与可信来源预算；不排队 | `LOGIN_GLOBAL_MAX=40/分钟`、可信来源 `10/分钟`、scrypt 同时最多 2 个；无槽位立即拒绝；数据库异常 fail-closed；只有 `TRUST_PROXY_HEADERS=1` 且 Caddy 共享密钥匹配才信任 `CF-Connecting-IP` | 全局 40 次后拒绝、61 秒后恢复；伪造 XFF/CF 头无效；密钥匹配才取来源 IP |
+| A03 | 改密、撤销旧会话、审计同一事务；当前浏览器新会话事务后才下发 Cookie | 新增 `password-change.ts`：用户行 `FOR UPDATE`，复核账户状态、密码版本、当前会话，事务内更新密码/撤销全部会话/建当前会话/写审计；提交后由 Action 下发 Cookie。CLI init/reset 也全部事务化 | 故障注入后密码、会话、审计全部回滚；改密成功旧会话全失效；CLI 重置故障回滚 |
+| A04 | 旧密码并发登录不得在重置后建有效会话 | `createSessionIfPasswordCurrent` 在用户行锁内再次确认密码版本/状态后才插入会话；与 CLI reset、改密串行化 | 登录与重置并发测试：旧密码验证通过但重置完成后不生成会话 |
+| A05 | 评估 `N=32768,r=8,p=3`，DUMMY 同成本，严格参数/编码，更新文档和仪表盘 | `password.ts` 固定 p=3；只接受 `N/r/p=32768/8/3`、salt 22 字符、hash 43 字符规范 base64url；p=1、畸形/超长编码拒绝；DUMMY 同参数；后台展示 p=3 | 单元测试 p=3 往返、p=1 拒绝、畸形编码拒绝；本机 p=3 约 262–282 ms/次；ARM64 由 CI `arm64-runtime` 实测 |
+| A06 | 生产强制 Secure；测试隔离；`__Host-`、无 Domain、Path=/ | `auth-cookies.ts`：生产强制 Secure（`COOKIE_SECURE=0` 也不关闭），`__Host-synapseai_session` / `__Host-synapseai_csrf`，`Path=/`、HttpOnly、SameSite=lax；仅 `SYNAPSE_TEST_MODE=1 && COOKIE_SECURE=0` 使用 `synapseai_test_*` | 单测；生产构建实际响应头 `Set-Cookie: __Host-synapseai_csrf=...; Path=/; ...; Secure; HttpOnly; SameSite=lax` |
+| A09 | CSRF 格式、字节长度恒定比较、畸形 Unicode 拒绝、完整 Origin、转发头一致、缺失来源明确拒绝、登录后轮换 | `csrf.ts` 只接受 64 位小写 hex，`Buffer` 实际 32 字节 + `timingSafeEqual`；Origin 必须是完整协议+主机，生产必须显式 `APP_ORIGIN=https`；核对 `X-Forwarded-Host/Proto`；无 Origin 只接受 `Sec-Fetch-Site: same-origin/none`；登录/改密/撤销其他设备后轮换，退出清除 | 单测畸形 Unicode/大写/63 位；E2E CSRF 篡改、登录后轮换；Caddy 覆盖转发头并注入密钥 |
+| A10 | 跳转仅规范化 `/admin` 或子路径 | `safeAdminNext` 拒绝 `//`、反斜杠、`..`、`%2f/%5c/%2e/%00`、绝对 URL、fragment、控制字符；非法统一回 `/admin` | 单测 10 组；E2E 5 种恶意 `next` |
+| A07 | 合并/采样重复拒绝审计，随机邮箱不能无限写审计 | `audit-sampler.ts`：同 action+key 15 分钟只写一次；全进程认证失败类 25 条/分钟上限；只控制写入，不删审计 | 单测 25/26 条边界；同 key 去重 |
+| A08 | 限流/会话有界低频清理，不删有效会话和活跃锁定 | `maintenance.ts`：登录记录每 10 分钟、会话每 60 分钟；单批 200/500；只删已解除且窗口超 7 天的限流记录、撤销超 7 天/过期会话；活跃锁定和有效会话保留 | 集成测试验证活跃锁定/有效会话保留，过期/撤销清理 |
+| A11 | CLI 不标未验证邮箱；init/reset 事务；重置撤销会话、清锁定 | `admin-cli.ts` 插入 `email_verified=null`；init/reset 全事务；reset 对目标 `FOR UPDATE`、撤销会话、删除该邮箱限流记录、写审计；失败整体回滚 | 集成测试：`emailVerified=null`；故障注入回滚；reset 后会话 0、锁定 0、审计存在 |
+| A12 | 生产必须显式迁移账户；密码文件类型/权限/大小；错误脱敏；禁止明文密码 | 生产缺 `MIGRATION_DATABASE_URL` 直接失败，不回退 `DATABASE_URL`；拒绝 `synapseai_app`；密码仅 TTY 隐藏输入或 `ADMIN_PASSWORD_FILE`（普通文件、600、1–4096 字节、属主当前用户）；拒绝 `--password`；非受控异常只输出“执行失败（详细信息已隐藏）” | 集成测试覆盖生产连接串、应用账户拒绝、宽权限文件、明文参数；代码路径无原始 SQL/连接串输出 |
 
-### 会话
+## 3. 关键实现说明
 
-- 32 字节 CSPRNG 令牌（base64url）；数据库只存 `sha256(token)`，原始令牌只在 HttpOnly Cookie。
-- 绝对有效期 7 天，空闲有效期 24 小时；`last_used_at` 刷新最小间隔 5 分钟，避免每请求写库。
-- 登录成功总是签发新令牌；若旧 Cookie 存在先撤销旧会话，防会话固定。
-- 修改密码、重置密码、禁用账户撤销全部会话；退出登录撤销当前会话。
-- 权限判定实时读取用户 `status` 与 `role`，禁用账户的旧会话立即失效。
-- 会话解析任何数据库异常由 `resolveSessionSafely` 捕获并返回 `null`，fail-closed。
+### 3.1 限流与资源保护
 
-### CSRF / 限流 / 跳转
+- 单账户：5 次失败 / 15 分钟窗口，锁定 15 分钟；成功后清零。
+- 全局：40 次登录请求 / 分钟；可信来源：10 次 / 分钟。全局与来源预算在进入 scrypt 前扣减，超出直接 429，不建立队列。
+- scrypt 并发槽位 2 个；拿不到槽位立即拒绝。按大阪 2 vCPU、单次约 32 MiB 计算，峰值约 64 MiB，不会因并发登录打满内存。
+- 来源 IP 只在 `TRUST_PROXY_HEADERS=1` 且 `X-SynapseAI-Proxy-Secret` 与 `SYNAPSE_PROXY_SECRET` 匹配时读取 `CF-Connecting-IP`；客户端自带的 XFF/CF 头不参与。
+- 限流 SQL 异常直接拒绝登录，不退化为“无限制”。
 
-- 双提交 Cookie：`synapseai_csrf`（HttpOnly）+ 表单隐藏字段；`timingSafeEqual` 比较。
-- 校验 `Origin` / `Sec-Fetch-Site`，拒绝跨站状态修改。
-- 登录限流按 `sha256(lower(email))` 计数：5 次失败 / 15 分钟窗口，锁定 15 分钟；不依赖可伪造的 IP 头。成功登录清零。
-- 登录跳转只允许 `/admin` 及其子路径，拒绝协议相对与站外 URL。
+### 3.2 密码与会话事务
 
-### 权限边界
+- 改密事务：锁定用户行 → 账户仍 ACTIVE/ADMIN → `password_hash` 仍等于 `expectedPasswordHash` → 当前会话仍有效 → 更新密码 → 撤销全部会话 → 建当前浏览器新会话 → 写审计 → 提交；提交后才 `Set-Cookie`。
+- 登录：先验证密码，再在用户行锁内确认密码版本/状态，条件插入会话；CLI reset 与改密在同一把用户行锁上串行化。
+- “退出其他设备”同样使用事务 + 行锁，撤销其他会话并写审计。
+- 故障注入只在测试钩子启用；抛错后整个事务回滚，不留下“密码已改、旧会话仍有效”。
 
-- 页面：`requireAdminPage`（未登录 307 到登录页，非 ADMIN 404，不泄露后台存在性）。
-- Route Handler：`requireAdminApi`（401/403）。
-- Server Action：`requireAdminAction`（401/403）。
-- `middleware.ts` 只做早期重定向与安全头，不作为唯一防线；每个页面、API、Action 各自服务端校验。
-- `/api/admin/session` 只返回 `id/email/name/role`，不返回密码哈希或会话记录。
+### 3.3 Cookie / CSRF / 跳转
 
-### 审计
+- 生产 Cookie 名带 `__Host-` 前缀，无 Domain，固定 `Path=/`；生产强制 Secure。
+- CSRF 双提交 Cookie + 表单字段；Cookie 与字段都必须是 64 位小写 hex，按解码后的 32 字节比较，畸形输入正常返回 403，不产生未处理异常。
+- Origin 校验使用 `APP_ORIGIN` 的完整 origin；同时核对 Caddy 覆盖的 `X-Forwarded-Host/Proto`。无 Origin 时只接受明确的 `Sec-Fetch-Site: same-origin|none`。
+- 登录成功、改密、退出其他设备后轮换 CSRF；退出同时清 session 与 csrf。
+- 登录跳转只允许规范化后的 `/admin` 或 `/admin/*`，其余回 `/admin`。
 
-复用 `audit_logs`，记录：`admin.init`、`admin.password_reset`、`auth.login`、`auth.login_failed`、`auth.login_blocked`、`auth.logout`、`auth.password_changed`、`auth.sessions_revoked`、`auth.forbidden`。
-登录失败只记录第 1 次与触发锁定的一次，避免日志膨胀；不写密码、令牌、Cookie、连接串。
-应用账户对 `audit_logs` 只有 `SELECT, INSERT`。
+### 3.4 审计与清理
 
-## 3. 数据库变更
+- 审计追加权限不变：应用账户只有 `SELECT/INSERT`，不能 UPDATE/DELETE。
+- 同 action+key 15 分钟采样；认证失败类全进程 25 条/分钟硬上限；随机邮箱请求最多制造有界审计。
+- 维护任务为进程内低频定时器，无独立服务；清理按批执行，只删过期/撤销超 7 天会话、已解除锁定超 1 天且窗口超 7 天的限流记录；活跃锁定、有效会话不删。
 
-新增最小迁移 `prisma/migrations/0002_auth/migration.sql`，未修改 `0001_init`：
+### 3.5 CLI 与部署边界
 
-- `sessions.last_used_at timestamptz(3) not null default now()`：现有 `sessions` 只有绝对过期，无法实现 24 小时空闲超时。
-- 新表 `login_attempts`：`key_hash` 唯一、`failure_count`、`window_start`、`blocked_until`、`updated_at`；`key_hash` 只存邮箱摘要，不存明文邮箱。
-- 索引：`login_attempts(blocked_until)`；沿用 `sessions(user_id)`、`sessions(expires)`。
-- `scripts/postgres/roles.sql` 的业务表数组加入 `login_attempts`；应用账户仅获 DML，`audit_logs` 仍仅 `SELECT/INSERT`，`_prisma_migrations` 无权限。
+- 生产 CLI 必须显式 `MIGRATION_DATABASE_URL`，拒绝 `synapseai_app`；非生产才允许回退 `DATABASE_URL`。
+- 密码文件必须是普通文件（拒绝符号链接/设备）、600、1–4096 字节、属主当前用户；拒绝 `--password`。
+- 所有非受控异常统一脱敏，保留受控业务错误。
+- `compose.prod.yaml` 强制 `COOKIE_SECURE=1`、`APP_ORIGIN`、`TRUST_PROXY_HEADERS=1`、`SYNAPSE_PROXY_SECRET`；Caddy 注入同 secret 并覆盖 `X-Forwarded-Proto/Host`。
+- `deploy.sh` 生产拒绝 `COOKIE_SECURE=0`、`SYNAPSE_TEST_MODE=1`，要求 `APP_ORIGIN=https://...` 和至少 32 位 secret。
 
-## 4. 管理员 CLI
+## 4. 测试与本地证据
 
-`scripts/admin-cli.ts`，构建为 `dist-admin/admin-cli.cjs`，已打入迁移镜像 `migrator`（`Dockerfile` 新增 `admin-bundler` 阶段）。
+环境：Kali Linux，PostgreSQL 17.5（`127.0.0.1:55432`），应用账户 `synapseai_app`，迁移账户 `synapseai_migrator`。
 
-- 命令：`init` / `reset`，必须 `--email`。
-- 密码只允许 TTY 隐藏输入或 `ADMIN_PASSWORD_FILE`（强制 600）；显式拒绝 `--password`。
-- 拒绝 `synapseai_app` 账户执行；优先 `MIGRATION_DATABASE_URL`。
-- `init` 幂等，重复执行返回非 0 且不覆盖已有密码。
-- `reset` 撤销该用户全部会话并写审计。
-- 镜像构建、CI、应用启动均不会自动创建管理员。
+| 项目 | 结果 |
+|---|---|
+| `pnpm typecheck` | 通过 |
+| `pnpm lint` | 通过（含新增测试文件） |
+| `pnpm test` | 6 个文件、52 项通过；`auth-hardening.test.ts` 22 项 |
+| `pnpm exec vitest ... tests/integration/auth.test.ts` | 21 项通过（应用账户 + 迁移账户 CLI） |
+| 全量 `pnpm test:integration`（超级用户 URL） | 43 项中 42 项通过；唯一失败为 `readyz` 错误密码用例——本机 PostgreSQL 为 `trust`，错误口令仍返回 200，CI 使用 `scram` 覆盖，非代码回归 |
+| `pnpm exec playwright test e2e/auth.spec.ts` | 12 项通过（19.7s），截图显示 p=3、1 用户/0 内容 |
+| `pnpm build` | 通过（standalone，middleware 34.2 kB） |
+| `pnpm admin:build` | 通过，`dist-admin/admin-cli.cjs` 10.1 kB |
+| 生产 Cookie 响应头 | `/login` 返回 `__Host-synapseai_csrf=...; Path=/; Max-Age=43200; Secure; HttpOnly; SameSite=lax` |
 
-## 5. 后台界面
+并发与故障注入覆盖：
 
-- `/login`：桌面/移动端、深浅色、错误提示、CSRF 隐藏字段。
-- `/admin`：统一布局、侧边栏、真实数据库统计、安全状态、最近审计事件。
-- `/admin/account`：当前管理员信息、修改密码、退出其他设备。
-- 侧边栏预留文章、课程、分类标签、媒体资源、审计日志、系统设置，统一标记“待开发”，未展示虚假数据。
-- 截图：
-  - `docs/p1-04/screenshots/login.png`
-  - `docs/p1-04/screenshots/admin-dashboard-desktop.png`
-  - `docs/p1-04/screenshots/admin-dashboard-mobile-dark.png`
+- 20 个并发失败请求最终 `failure_count=20`，无唯一约束异常、无丢失更新。
+- 改密故障注入：密码、会话、审计全部回滚。
+- 改密成功：旧会话全部失效，只下发当前浏览器新会话。
+- 登录与 CLI 重置并发：旧密码不会在重置后生成有效会话。
+- CLI reset 故障注入：密码哈希、未撤销会话、未删除锁定、审计均保持原状；成功 reset 后撤销会话、清锁定、写审计。
+- 清理：活跃锁定、有效会话保留；过期/撤销记录删除。
 
-## 6. 测试与 CI
+scrypt p=3 本机基准（linux/x64，8 vCPU，非生产 ARM64）：
 
-### 本地结果（Kali，真实 PostgreSQL 17.5，应用账户 `synapseai_app`）
+- hash：262 / 264 / 272 ms
+- verify：263 / 265 / 282 ms
+- RSS 增量：0–4 MB（单次 32 MiB 工作内存，压测时按并发槽位计）
+- 参数前缀：`scrypt$32768$8$3$`
 
-- `pnpm lint`：通过
-- `pnpm typecheck`：通过
-- `pnpm test`：30 项通过（新增认证 fail-closed 单元测试）
-- `pnpm build`：通过，生成 standalone 产物
-- `pnpm test:integration`（仅认证套件，应用账户 + 迁移账户 CLI）：16 项通过
-- 既有集成套件 + 认证套件共 38 项，37 项通过；`readyz` 错误密码用例在本机因 PostgreSQL `trust` 认证无法验证错误口令而返回 200，CI 使用 `scram` 可正常覆盖，非代码回归
-- Playwright `e2e/auth.spec.ts`：12 项通过
+ARM64 证据由 CI `arm64-runtime` 在真实 `linux/arm64` 容器内运行 `prisma/arm64-prisma-check.ts` 输出 hash/verify 毫秒与 RSS 增量；本次推送后以该 job 日志为准。
 
-### E2E 覆盖
+## 5. CI 门禁
 
-正确/错误/不存在账户登录、伪造会话 Cookie、未登录后台与 API、登录限流、CSRF 篡改、恶意 `next`、API 不泄露敏感字段、退出后旧会话失效、禁用账户旧会话失效、改密后其他设备失效、移动端深色主题。
+保留原有 13 个 job：
 
-### 认证集成测试覆盖
+`quality`、`e2e`、`integration`、`auth-integration`、`secret-scan`、`audit`、`caddy-validate`、`compose-validate`、`db-roles`、`deploy-drill`、`restore-drill`、`arm64-runtime`、`publish`。
 
-0002 迁移、scrypt 往返/随机盐/畸形哈希、会话只存摘要、绝对过期、空闲超时并撤销、撤销、禁用账户、限流窗口/锁定/清零、审计脱敏、应用账户权限矩阵、CLI init 幂等/reset 撤销/拒绝明文密码。
+本轮变更：
 
-### CI 门禁
+- `e2e`：增加测试模式、`APP_ORIGIN`、代理 secret 环境；Playwright 使用隔离测试 Cookie。
+- `caddy-validate`：容器 validate 传入 `SYNAPSE_PROXY_SECRET`。
+- `compose-validate`：export 新增认证变量；负向断言“缺 `MIGRATION_DATABASE_URL` 必须渲染失败”。
+- `auth-integration`：21 项真实 PostgreSQL 测试（应用账户）。
+- `arm64-runtime`：CLI 同时传 `MIGRATION_DATABASE_URL`（migrator 镜像 `NODE_ENV=production` 必需）；p=3 计时/RSS。
+- `deploy-drill` / `restore-drill`：`.env` 增加 `APP_ORIGIN`、`SYNAPSE_PROXY_SECRET`、`COOKIE_SECURE=1`。
 
-- `quality`：新增 `pnpm admin:build`、CLI 无参数入口断言、Dockerfile `admin-bundler` 复制断言、standalone `server.js` 断言。
-- `e2e`：真实 PostgreSQL service + 角色初始化 + 0001/0002 迁移 + CLI 初始化管理员 + Playwright；上传截图与失败报告。
-- `auth-integration`：独立 PostgreSQL、`synapseai_migrator` 迁移、`synapseai_app` 运行测试，验证最小权限与 CLI。
-- `arm64-runtime`：新增 ARM64 容器内 scrypt 哈希/校验、会话创建/解析/撤销；新增迁移镜像内管理员 CLI 执行；`arm64-check.mjs` 业务表清单加入 `login_attempts`。
-- `publish.needs` 加入 `auth-integration`，任一检查失败不发布。
-- 既有 secret-scan、audit、Caddy、compose、db-roles、deploy-drill、restore-drill 全部保留。
+完整 CI 运行地址：**待本次推送后回填**。
 
-## 7. 剩余风险与上线方案
+## 6. 上线前待办与剩余风险
 
-正式开放后台前必须完成（阻塞上线，不阻塞代码审查）：
+必须先完成（阻塞开放后台，不阻塞复审）：
 
-1. 轮换历史暴露的 Cloudflare Tunnel Token。
-2. 收窄 GHCR 拉取凭据，Actions 查询凭据保持独立并最小权限。
-3. 认证 PR 通过 ChatGPT 独立审查后再合并。
-4. 生产迁移只跑 `migrate deploy`，禁止 `migrate reset` / `db push` / 删卷；上线窗口先备份。
-5. 生产管理员只在部署完成后由运维通过迁移镜像 CLI 创建，不写入 CI/仓库。
-6. 首次开放 `/admin` 前确认 `COOKIE_SECURE` 未被置 0、HTTPS 正常、Caddy 安全头生效。
+1. 轮换历史暴露的 Cloudflare Tunnel Token；保持 `cloudflared.service` 单连接器。
+2. 收窄 GHCR 拉取凭据；Actions 查询 PAT 独立最小权限。
+3. PR #12 复审通过后才能合并；合并后在预发布/生产窗口执行 `migrate deploy`，禁止 `migrate reset` / `db push` / 删卷。
+4. 生产管理员只在部署完成后由运维用迁移镜像 CLI 创建，密码走 TTY 或 600 文件；不写入 CI/仓库。
+5. 首次开放 `/admin` 前，用真实 Caddy + Cloudflare 链路做一次 HTTPS 登录/改密 smoke，确认 `APP_ORIGIN`、转发头、`__Host-` Cookie、CSRF 轮换全部生效。
+6. 确认生产 `.env` 无 `COOKIE_SECURE=0`、无 `SYNAPSE_TEST_MODE=1`、`SYNAPSE_PROXY_SECRET` ≥32 位。
 
-已识别但本阶段不阻塞的风险：
+已知但本阶段不阻塞：
 
-- 会话清理没有定时任务，过期/撤销记录会保留；不影响授权正确性，后续加清理任务。
-- 限流按账户标识，不按 IP；可被分布式尝试多个邮箱，但无法绕过单账户锁定。未引入 Redis，符合本阶段约束。
-- 无 MFA、无细粒度 RBAC；当前只有单一 `ADMIN` 角色。
-- scrypt 单次约 32 MiB，登录并发高时需关注内存；已有 5 次/15 分钟限流。
-- 管理后台无独立审计查看页，审计只在仪表盘展示最近事件；侧边栏标记待开发。
+- 全局预算、审计采样是单进程内存状态；当前单实例部署适用，未来横向扩容会按实例放大，需要再评估共享限流。
+- CSRF 双提交不能抵御同源 XSS 或同源应用被完全接管；`__Host-` + Origin + Fetch Metadata 降低跨站风险。
+- 维护任务随进程启动，重启会重置计时；清理幂等，不会删除有效数据。
+- 无 MFA、无细粒度 RBAC；当前单一 `ADMIN` 角色。
+- scrypt p=3 单次约 32 MiB，已用 2 个并发槽位封顶；若未来提高并发需重新评估内存。
+- ARM64 实际耗时以 CI 为准，本机 x64 数据不作为生产容量结论。
 
-## 8. 交付状态
+## 7. 交付状态
 
-- P1-04A：已合并、已在大阪完成 systemd 托管与验收。
-- P1-04B–H：代码、测试、CI、截图已完成；认证 PR #12 已提交（https://github.com/q19166039-gif/synapseai/pull/12），等待 ChatGPT 独立审查。
-- 提交审查的代码 head：`2abd9b07399fb63358e899723ac92e969f34e965`；GitHub Actions 全部 13 个检查 job 通过，`Publish ARM64 Image` 按非 main 规则跳过。
-- 未合并、未部署、未在生产创建管理员、未开放新后台。
+- P1-04A：已合并并完成大阪 systemd 验收，本轮不修改 Tunnel。
+- P1-04B–H + P1-04R A01–A12：代码、测试、部署配置已完成；PR #12 保持 open，等待复审。
+- **未合并、未部署认证、未在生产创建管理员、未开放正式后台。**

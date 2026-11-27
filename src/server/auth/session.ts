@@ -1,31 +1,18 @@
 import { cookies } from "next/headers";
-import { createSessionRecord, resolveSessionRecord, revokeSessionByToken, type SessionRecord } from "./session-store";
-import { generateSessionToken } from "./tokens";
+import { authCookieOptions, sessionCookieName } from "@/lib/auth-cookies";
+import { resolveSessionRecord, revokeSessionByToken, type SessionRecord } from "./session-store";
 
-export const SESSION_COOKIE = "synapseai_session";
+export const SESSION_COOKIE_MAX_AGE = 7 * 24 * 60 * 60;
 
-function cookieOptions() {
-  return {
-    httpOnly: true,
-    secure: process.env.COOKIE_SECURE !== "0" && process.env.NODE_ENV === "production",
-    sameSite: "lax" as const,
-    path: "/",
-  };
-}
-
-/** 登录成功后总是生成新令牌（防会话固定）；若存在旧 Cookie，先撤销旧会话 */
-export async function createSessionForUser(userId: string, oldToken?: string | null): Promise<string> {
-  if (oldToken) await revokeSessionByToken(oldToken);
-  const token = generateSessionToken();
-  await createSessionRecord(userId, token);
+/** 仅在数据库事务成功返回后调用；Cookie 不参与事务。 */
+export async function setSessionCookie(token: string): Promise<void> {
   const store = await cookies();
-  store.set(SESSION_COOKIE, token, { ...cookieOptions(), maxAge: 7 * 24 * 60 * 60 });
-  return token;
+  store.set(sessionCookieName(), token, { ...authCookieOptions(SESSION_COOKIE_MAX_AGE) });
 }
 
 export async function clearSessionCookie(): Promise<void> {
   const store = await cookies();
-  store.set(SESSION_COOKIE, "", { ...cookieOptions(), maxAge: 0 });
+  store.set(sessionCookieName(), "", { ...authCookieOptions(0) });
 }
 
 /**
@@ -43,14 +30,14 @@ export async function resolveSessionSafely(token: string): Promise<SessionRecord
 
 export async function getCurrentSession(): Promise<SessionRecord | null> {
   const store = await cookies();
-  const token = store.get(SESSION_COOKIE)?.value;
+  const token = store.get(sessionCookieName())?.value;
   if (!token) return null;
   return resolveSessionSafely(token);
 }
 
 export async function getSessionToken(): Promise<string | null> {
   const store = await cookies();
-  return store.get(SESSION_COOKIE)?.value ?? null;
+  return store.get(sessionCookieName())?.value ?? null;
 }
 
 export async function revokeCurrentSession(): Promise<void> {

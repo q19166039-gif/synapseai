@@ -72,6 +72,12 @@ log "迁移镜像: $MIGRATE_IMAGE ($MIG_KIND)"
 if [ "$DEPLOY_ENV" = "production" ] && [ "$DEPLOY_TEST_MODE" != "1" ]; then
   grep -qE '^MIGRATION_DATABASE_URL=.*[^ ]' "$ENV_FILE" || die "生产环境必须在 $ENV_FILE 显式配置 MIGRATION_DATABASE_URL（禁止回退到应用账户连接串）"
   [ -n "$MANIFEST" ] || die "生产部署必须提供 --manifest release-manifest.json（含 appDigest / migrateDigest / commit）"
+  # P1-04R A06/A09：生产不允许测试 Cookie 配置，也不允许缺省 Origin/代理密钥
+  if grep -qE '^(COOKIE_SECURE=0|SYNAPSE_TEST_MODE=1)' "$ENV_FILE"; then
+    die "生产环境禁止 COOKIE_SECURE=0 / SYNAPSE_TEST_MODE=1（会关闭 Secure Cookie）"
+  fi
+  grep -qE '^APP_ORIGIN=https://[^ /]+' "$ENV_FILE" || die "生产环境必须配置 APP_ORIGIN=https://<公网主机>"
+  grep -qE '^SYNAPSE_PROXY_SECRET=[A-Za-z0-9_-]{32,}' "$ENV_FILE" || die "生产环境必须配置至少 32 位的 SYNAPSE_PROXY_SECRET"
 fi
 
 # --- 1. 拉取并校验镜像来源 ---

@@ -42,6 +42,11 @@ services:
     environment:
       NODE_ENV: production
       DATABASE_URL: ${DATABASE_URL:?set in .env}
+      # P1-04R A06/A09：生产强制 Secure Cookie，Origin 与代理信任边界显式配置
+      COOKIE_SECURE: "1"
+      APP_ORIGIN: ${APP_ORIGIN:?生产必须显式配置 APP_ORIGIN（完整 https://协议+主机）}
+      TRUST_PROXY_HEADERS: "1"
+      SYNAPSE_PROXY_SECRET: ${SYNAPSE_PROXY_SECRET:?生产必须配置 Caddy 注入的代理共享密钥}
     depends_on:
       postgres:
         condition: service_healthy
@@ -71,6 +76,8 @@ services:
       - ./Caddyfile:/etc/caddy/Caddyfile:ro
       - caddy_data:/data
       - caddy_config:/config
+    environment:
+      SYNAPSE_PROXY_SECRET: ${SYNAPSE_PROXY_SECRET:?生产必须配置 Caddy 注入的代理共享密钥}
     depends_on:
       app:
         condition: service_healthy

@@ -1,7 +1,7 @@
 import { NextResponse, type NextRequest } from "next/server";
+import { authCookieOptions, csrfCookieName } from "@/lib/auth-cookies";
 
-/** CSRF 双提交 Cookie：HttpOnly，登录页/后台表单从服务端读取后写入隐藏字段 */
-const CSRF_COOKIE = "synapseai_csrf";
+const CSRF_COOKIE_MAX_AGE = 12 * 60 * 60;
 
 function newCsrfToken(): string {
   // Edge Runtime 提供 Web Crypto；两次 UUID 拼接得到 64 位十六进制
@@ -14,19 +14,16 @@ function newCsrfToken(): string {
  * 静态资源（/_next/static 等）不经过该中间件。
  */
 export function middleware(request: NextRequest) {
-  const existing = request.cookies.get(CSRF_COOKIE)?.value;
+  const cookieName = csrfCookieName();
+  const existing = request.cookies.get(cookieName)?.value;
+  // 缺失或畸形（例如被篡改/旧格式）时重新生成，避免登录页一直携带无效令牌。
+  const valid = existing !== undefined && /^[a-f0-9]{64}$/.test(existing);
   let response: NextResponse;
-  if (!existing) {
+  if (!valid) {
     const token = newCsrfToken();
-    request.cookies.set(CSRF_COOKIE, token);
+    request.cookies.set(cookieName, token);
     response = NextResponse.next({ request });
-    response.cookies.set(CSRF_COOKIE, token, {
-      httpOnly: true,
-      secure: process.env.NODE_ENV === "production" && process.env.COOKIE_SECURE !== "0",
-      sameSite: "lax",
-      path: "/",
-      maxAge: 60 * 60 * 12,
-    });
+    response.cookies.set(cookieName, token, { ...authCookieOptions(CSRF_COOKIE_MAX_AGE) });
   } else {
     response = NextResponse.next();
   }

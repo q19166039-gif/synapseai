@@ -204,15 +204,23 @@ async function main() {
     else bad("分类删除保护", `错误码 ${code ?? error}`);
   }
 
-  // 11) 密码哈希与会话验证（P1-04，必须在 ARM64 真实容器内）
+  // 11) 密码哈希与会话验证（P1-04R：ARM64 真实容器测量 p=3 实际耗时）
   try {
+    const rssBefore = process.memoryUsage().rss;
+    const started = performance.now();
     const stored = await hashPassword("Arm64-Pass-2026a");
+    const hashedAt = performance.now();
     const correct = await verifyPassword("Arm64-Pass-2026a", stored);
+    const verifiedAt = performance.now();
     const wrong = await verifyPassword("wrong-password", stored);
-    if (correct && !wrong && stored.startsWith("scrypt$32768$8$1$")) {
-      ok("ARM64 scrypt 密码哈希与校验");
+    const rssAfter = process.memoryUsage().rss;
+    const hashMs = Math.round(hashedAt - started);
+    const verifyMs = Math.round(verifiedAt - hashedAt);
+    const rssDeltaMb = Math.round((rssAfter - rssBefore) / 1024 / 1024);
+    if (correct && !wrong && stored.startsWith("scrypt$32768$8$3$")) {
+      ok("ARM64 scrypt p=3 密码哈希与校验", `hash=${hashMs}ms verify=${verifyMs}ms rssΔ=${rssDeltaMb}MB`);
     } else {
-      bad("ARM64 scrypt 密码哈希与校验", `correct=${correct} wrong=${wrong}`);
+      bad("ARM64 scrypt p=3 密码哈希与校验", `correct=${correct} wrong=${wrong} prefix=${stored.slice(0, 24)}`);
     }
 
     const token = generateSessionToken();

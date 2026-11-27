@@ -4,7 +4,8 @@ export type AuthErrorCode =
   | "CSRF_FAILED"
   | "BAD_ORIGIN"
   | "RATE_LIMITED"
-  | "INVALID_INPUT";
+  | "INVALID_INPUT"
+  | "CONFLICT";
 
 export class AuthError extends Error {
   readonly code: AuthErrorCode;
