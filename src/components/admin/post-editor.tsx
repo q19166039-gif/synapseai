@@ -54,6 +54,17 @@ export interface EditorPost {
 }
 
 type SaveState = "idle" | "dirty" | "saving" | "saved" | "error" | "conflict";
+
+interface DraftSnapshot {
+  title?: string;
+  slug?: string;
+  summary?: string;
+  content?: string;
+  categoryId?: string;
+  tagIds?: string[];
+  isPinned?: boolean;
+  baseUpdatedAt?: string | null;
+}
 type Operation = "save" | "autosave" | "publish" | "archive" | "restore";
 
 function suggestSlug(title: string): string {
@@ -141,6 +152,8 @@ export function PostEditor({
   const draftLoadedRef = useRef(false);
   const [navigationLocked, setNavigationLocked] = useState(false);
   const [draftRestored, setDraftRestored] = useState(false);
+  const [conflictDraft, setConflictDraft] = useState<DraftSnapshot | null>(null);
+  const [conflictCopied, setConflictCopied] = useState(false);
 
   const markDirty = useCallback(() => {
     if (navigationLockedRef.current) return;
@@ -281,11 +294,14 @@ export function PostEditor({
   }, []);
 
   const draftKey = postId ? `synapse-admin-draft:${postId}` : "synapse-admin-draft:new";
+  const conflictKey = postId ? `synapse-admin-draft-conflict:${postId}` : "synapse-admin-draft-conflict:new";
 
   useEffect(() => {
     if (draftLoadedRef.current) return;
     draftLoadedRef.current = true;
     try {
+      const conflictRaw = window.sessionStorage.getItem(conflictKey);
+      if (conflictRaw) setConflictDraft(JSON.parse(conflictRaw) as DraftSnapshot);
       const raw = window.sessionStorage.getItem(draftKey);
       if (!raw) return;
       const draft = JSON.parse(raw) as {
@@ -298,13 +314,20 @@ export function PostEditor({
         isPinned?: boolean;
         baseUpdatedAt?: string | null;
       };
-      if (postId && updatedAt && draft.baseUpdatedAt && draft.baseUpdatedAt !== updatedAt) return;
+      if (postId && updatedAt && draft.baseUpdatedAt && draft.baseUpdatedAt !== updatedAt) {
+        // 服务器已有更新版本。不要自动覆盖，也不要把冲突稿降级成普通草稿；
+        // 保留独立冲突快照，用户可查看、复制后人工合并。
+        window.sessionStorage.setItem(conflictKey, raw);
+        window.sessionStorage.removeItem(draftKey);
+        setConflictDraft(draft);
+        return;
+      }
       if (
         draft.title === title &&
         draft.slug === slug &&
         draft.summary === summary &&
         draft.content === content &&
-        (!draft.categoryId || draft.categoryId === categoryId) &&
+        (draft.categoryId === undefined || draft.categoryId === categoryId) &&
         (!draft.tagIds || draft.tagIds.join(",") === selectedTagIds.join(",")) &&
         Boolean(draft.isPinned) === isPinned
       ) {
@@ -325,7 +348,7 @@ export function PostEditor({
     } catch {
       // 损坏的草稿快照不应阻止编辑器打开。
     }
-  }, [categoryId, content, draftKey, isPinned, markDirty, postId, selectedTagIds, slug, summary, title, updatedAt]);
+  }, [categoryId, conflictKey, content, draftKey, isPinned, markDirty, postId, selectedTagIds, slug, summary, title, updatedAt]);
 
   useEffect(() => {
     if (!dirty || navigationLocked) return;
@@ -569,6 +592,26 @@ export function PostEditor({
     void persist("archive");
   };
 
+  const copyConflictDraft = async () => {
+    if (!conflictDraft) return;
+    try {
+      await navigator.clipboard.writeText(conflictDraft.content ?? "");
+      setConflictCopied(true);
+    } catch {
+      setError("复制失败，请在“查看冲突草稿”中手动复制。");
+    }
+  };
+
+  const discardConflictDraft = () => {
+    try {
+      window.sessionStorage.removeItem(conflictKey);
+    } catch {
+      // ignore storage failures
+    }
+    setConflictDraft(null);
+    setConflictCopied(false);
+  };
+
   return (
     <div
       className={cn(
@@ -676,6 +719,29 @@ export function PostEditor({
           </div>
         ) : null}
       </header>
+
+      {conflictDraft ? (
+        <div role="alert" className="rounded-lg border border-amber-300/80 bg-amber-50 px-3 py-3 text-xs text-amber-900 dark:border-amber-800/60 dark:bg-amber-950/30 dark:text-amber-100">
+          <div className="flex items-start gap-2">
+            <TriangleAlert className="mt-0.5 h-4 w-4 shrink-0" aria-hidden />
+            <div className="min-w-0 flex-1 space-y-2">
+              <p className="font-medium">检测到基于旧版本的未保存草稿。服务器已有更新，未自动恢复，避免覆盖新内容。</p>
+              <details className="rounded-md border border-amber-300/60 bg-[color:var(--card)]/70 p-2">
+                <summary className="cursor-pointer select-none">查看冲突草稿</summary>
+                <pre className="mt-2 max-h-48 overflow-auto whitespace-pre-wrap break-words text-[11px] text-[color:var(--foreground)]">{conflictDraft.content}</pre>
+              </details>
+              <div className="flex flex-wrap gap-2">
+                <Button type="button" size="sm" variant="outline" className="h-8 text-[11px]" onClick={() => void copyConflictDraft()}>
+                  {conflictCopied ? "已复制" : "复制草稿"}
+                </Button>
+                <Button type="button" size="sm" variant="ghost" className="h-8 text-[11px]" onClick={discardConflictDraft}>
+                  丢弃冲突草稿
+                </Button>
+              </div>
+            </div>
+          </div>
+        </div>
+      ) : null}
 
       {draftRestored ? (
         <div role="status" className="flex items-center gap-2 rounded-lg border border-sky-300/70 bg-sky-50 px-3 py-2 text-xs text-sky-800 dark:border-sky-800/60 dark:bg-sky-950/30 dark:text-sky-200">
