@@ -141,3 +141,104 @@ test("SEO 与安全头：robots、sitemap、HSTS", async ({ page, request }) => 
   expect(sitemapText).not.toContain("/posts/e2e-knowledge-draft");
   expect(sitemapText).not.toContain("/posts/e2e-knowledge-archived");
 });
+
+test("K05 客户端路由 A→分类→B、后退恢复、主题切换与复制按钮", async ({ page }) => {
+  await page.setViewportSize({ width: 1440, height: 1000 });
+  await page.context().grantPermissions(["clipboard-read", "clipboard-write"]);
+  await page.addInitScript(() => {
+    (window as { __routeEvents?: string[] }).__routeEvents = [];
+    document.addEventListener("click", (event) => {
+      const target = event.target as HTMLElement | null;
+      const anchor = target?.closest("a");
+      if (anchor) (window as { __routeEvents?: string[] }).__routeEvents?.push(anchor.getAttribute("href") ?? "");
+    });
+  });
+
+  await page.goto(SHOWCASE);
+  await expect(page.getByRole("heading", { level: 1 })).toContainText("知识库渲染验收");
+  await expect(page.locator(".article-body .mermaid-canvas")).toHaveAttribute("aria-busy", "false", {
+    timeout: 30_000,
+  });
+  await expect(page.locator(".article-body .mermaid-canvas svg")).toBeVisible();
+
+  // 通过 Next Link 离开文章 A，再进入文章 B；两次都是客户端路由，不整页刷新。
+  await page.getByRole("link", { name: /工程实践/ }).first().click();
+  await expect(page).toHaveURL(/\/categories\/e2e-engineering$/);
+  await expect(page.getByRole("heading", { level: 1 })).toContainText("工程实践");
+  await page.getByRole("link", { name: "导航样本：Markdown、公式与复制" }).click();
+  await expect(page).toHaveURL(/\/posts\/e2e-knowledge-navigation$/);
+  await expect(page.getByRole("heading", { level: 1 })).toContainText("导航样本");
+  await expect(page.locator(".article-body .mermaid-canvas")).toHaveAttribute("aria-busy", "false", {
+    timeout: 30_000,
+  });
+  await expect(page.locator(".article-body .mermaid-canvas svg")).toBeVisible();
+  await expect(page.locator(".article-body .katex").first()).toBeVisible();
+
+  // B 上的复制按钮只绑定当前文章的节点，不能残留 A 的旧监听。
+  const copyB = page.locator(".article-body .code-copy").first();
+  await copyB.click();
+  await expect(copyB).toHaveText("已复制");
+
+  // 浏览器后退：B→分类→A，A 的 Mermaid 与复制按钮必须重新可用。
+  await page.goBack();
+  await expect(page).toHaveURL(/\/categories\/e2e-engineering$/);
+  await page.goBack();
+  await expect(page).toHaveURL(/\/posts\/e2e-knowledge-showcase$/);
+  await expect(page.getByRole("heading", { level: 1 })).toContainText("知识库渲染验收");
+  await expect(page.locator(".article-body .mermaid-canvas")).toHaveAttribute("aria-busy", "false", {
+    timeout: 30_000,
+  });
+  await expect(page.locator(".article-body .mermaid-canvas svg")).toBeVisible();
+  const copyA = page.locator(".article-body .code-copy").first();
+  await copyA.click();
+  await expect(copyA).toHaveText("已复制");
+
+  // 前进回到 B，确认旧 A 的异步结果没有污染 B。
+  await page.goForward();
+  await expect(page).toHaveURL(/\/categories\/e2e-engineering$/);
+  await page.goForward();
+  await expect(page).toHaveURL(/\/posts\/e2e-knowledge-navigation$/);
+  await expect(page.getByRole("heading", { level: 1 })).toContainText("导航样本");
+  await expect(page.locator(".article-body .mermaid-canvas svg")).toBeVisible({ timeout: 30_000 });
+
+  // 主题切换触发 Mermaid 重渲染，但不丢失图或产生重复节点。
+  const html = page.locator("html");
+  if (!(await html.evaluate((node) => node.classList.contains("dark")))) {
+    await page.getByRole("button", { name: "切换到深色主题" }).click();
+  }
+  await expect(html).toHaveClass(/dark/);
+  await expect(page.locator(".article-body .mermaid-canvas")).toHaveAttribute("aria-busy", "false", {
+    timeout: 30_000,
+  });
+  await expect(page.locator(".article-body .mermaid-canvas svg")).toHaveCount(1);
+
+  // 标题锚点复制保留 history.state，不得用 null 覆盖 Next.js 路由状态。
+  const historyStateBefore = await page.evaluate(() => history.state);
+  await page.locator(".heading-anchor").first().click();
+  await expect(page).toHaveURL(/#/);
+  const historyStateAfter = await page.evaluate(() => history.state);
+  expect(historyStateAfter).toEqual(historyStateBefore);
+  await expect(page.getByRole("heading", { level: 1 })).toContainText("导航样本");
+  await expect(page.locator(".article-body .mermaid-canvas svg")).toBeVisible({ timeout: 30_000 });
+});
+
+test("K02 恶意 Mermaid 在真实浏览器完成后仍无脚本/事件/外部链接", async ({ page }) => {
+  await page.setViewportSize({ width: 1440, height: 1000 });
+  const res = await page.goto("/posts/e2e-mermaid-hostile");
+  expect(res?.status()).toBe(200);
+  const article = page.locator(".article-body");
+
+  const renderable = article.locator(".mermaid-block[data-mermaid]");
+  await expect(renderable).toHaveCount(1);
+  await expect(renderable.locator(".mermaid-canvas")).toHaveAttribute("aria-busy", "false", {
+    timeout: 30_000,
+  });
+  await expect(article.locator(".mermaid-error")).toHaveCount(1);
+  await expect(article.locator(".mermaid-error")).toContainText("已拒绝渲染");
+  await expect(article.locator(".mermaid-error")).not.toHaveAttribute("data-mermaid", /.+/);
+
+  expect(await page.evaluate(() => (window as { __mermaidXss?: number }).__mermaidXss)).toBeUndefined();
+  await expect(renderable.locator("script, img[onerror], [onclick]")).toHaveCount(0);
+  await expect(renderable.locator('a[href^="javascript:"], a[href^="data:"]')).toHaveCount(0);
+  await expect(renderable.locator("[onerror], [onclick], [onload]")).toHaveCount(0);
+ });

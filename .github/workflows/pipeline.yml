@@ -745,6 +745,8 @@ jobs:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
       - uses: docker/setup-qemu-action@29109295f81e9208d7d86ff1c6c12d2833863392 # v3.6.0
       - uses: docker/setup-buildx-action@e468171a9de216ec08956ac3ada2f0791b6bd435 # v3.11.1
+      - name: 安装 psql 客户端（页面验证后清理 ARM64 样本）
+        run: sudo apt-get update && sudo apt-get install -y postgresql-client
       - name: 构建 linux/arm64 应用镜像（不推送）
         uses: docker/build-push-action@263435318d21b8e681c14492fe198d362a7d2c83 # v6.18.0
         with:
@@ -817,7 +819,7 @@ jobs:
             -e DATABASE_URL="postgresql://synapseai:arm64-test-password@127.0.0.1:5432/synapseai_test?schema=public" \
             -e NODE_ENV=production \
             synapseai:arm64-migrate node prisma/arm64-check.mjs | tee /tmp/arm64-smoke.log
-      - name: ARM64 应用容器 readyz 真实查询
+      - name: ARM64 应用容器 readyz 与完整 Markdown 文章安全输出
         run: |
           set -euo pipefail
           docker run -d --name arm64-app --network host \
@@ -825,13 +827,46 @@ jobs:
             -e NODE_ENV=production \
             synapseai:arm64
           for i in $(seq 1 30); do
-            if curl -fsS http://127.0.0.1:3000/api/readyz > /tmp/readyz.json 2>/dev/null; then break; fi
+            if curl -fsS --noproxy '*' http://127.0.0.1:3000/api/readyz > /tmp/readyz.json 2>/dev/null; then break; fi
             sleep 2
           done
           cat /tmp/readyz.json
           grep -q '"status":"ready"' /tmp/readyz.json
+
+          # 完整 Markdown 页面：同一 PUBLISHED 样本由 arm64-check 写入，页面必须真实渲染公式/高亮/图表。
+          ARTICLE_URL="http://127.0.0.1:3000/posts/arm64-check-published"
+          curl -fsS --noproxy '*' "$ARTICLE_URL" > /tmp/arm64-article.html
+          grep -q 'ARM64 完整 Markdown 样本' /tmp/arm64-article.html
+          grep -q 'class="katex"' /tmp/arm64-article.html
+          grep -q 'data-mermaid=' /tmp/arm64-article.html
+          grep -q 'github-light' /tmp/arm64-article.html
+          grep -q 'data-copy-code="true"' /tmp/arm64-article.html
+          if grep -q "<script>alert('arm64-xss')</script>" /tmp/arm64-article.html; then
+            echo "ARM64 页面泄漏原始 script"; exit 1
+          fi
+          if grep -q 'onerror' /tmp/arm64-article.html; then
+            echo "ARM64 页面泄漏 onerror 属性"; exit 1
+          fi
+          if grep -q 'javascript:' /tmp/arm64-article.html; then
+            echo "ARM64 页面泄漏 javascript: 协议"; exit 1
+          fi
+
+          curl -fsSI --noproxy '*' "$ARTICLE_URL" | tr -d '\r' > /tmp/arm64-headers.txt
+          grep -qi '^strict-transport-security: max-age=86400' /tmp/arm64-headers.txt
+          echo "ARM64 完整 Markdown 页面与 HSTS 验证通过"
           docker logs arm64-app | tail -n 20
-          docker rm -f arm64-app
+
+      - name: 清理 ARM64 应用容器与发布样本
+        if: always()
+        run: |
+          docker rm -f arm64-app >/dev/null 2>&1 || true
+          psql "postgresql://synapseai:arm64-test-password@127.0.0.1:5432/synapseai_test" -v ON_ERROR_STOP=1 <<'SQL'
+          DELETE FROM post_tags WHERE post_id IN (SELECT id FROM posts WHERE slug LIKE 'arm64-check-%');
+          DELETE FROM posts WHERE slug LIKE 'arm64-check-%';
+          DELETE FROM categories WHERE slug = 'arm64-check-cat';
+          DELETE FROM tags WHERE slug = 'arm64-check-tag';
+          DELETE FROM users WHERE email = 'arm64-check@example.com';
+          SQL
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         if: always()
         with:
@@ -840,6 +875,8 @@ jobs:
             /tmp/arm64-smoke.log
             /tmp/arm64-prisma.log
             /tmp/arm64-admin-cli.log
+            /tmp/arm64-article.html
+            /tmp/arm64-headers.txt
           retention-days: 30
 
   publish:

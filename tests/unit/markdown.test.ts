@@ -85,9 +85,9 @@ describe("Markdown 安全渲染（P1-06）", () => {
 
   it("标题锚点生成稳定 slug，重复标题自动加后缀", async () => {
     const rendered = await renderMarkdown("## 重复\n\n## 重复\n\n### 子标题");
-    expect(rendered.toc.map((item) => item.id)).toEqual(["重复", "重复-1", "子标题"]);
-    expect(rendered.html).toContain('id="重复"');
-    expect(rendered.html).toContain('id="重复-1"');
+    expect(rendered.toc.map((item) => item.id)).toEqual(["synapse-重复", "synapse-重复-1", "synapse-子标题"]);
+    expect(rendered.html).toContain('id="synapse-重复"');
+    expect(rendered.html).toContain('id="synapse-重复-1"');
     expect(rendered.html).toContain("data-copy-heading");
   });
 

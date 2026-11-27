@@ -275,6 +275,13 @@ export interface SearchInput {
   pageSize: number;
 }
 
+/** 搜索参数上限与事务预算；与公开搜索 schema 保持一致，直接调用方也会被钳制。 */
+export const SEARCH_MAX_QUERY_CHARS = 80;
+export const SEARCH_MAX_PAGE = 10_000;
+export const SEARCH_MAX_PAGE_SIZE = 20;
+export const SEARCH_TRANSACTION_TIMEOUT_MS = 10_000;
+export const SEARCH_TRANSACTION_MAX_WAIT_MS = 2_000;
+
 function publicPostWhere(now: Date) {
   return {
     status: PostStatus.PUBLISHED,
@@ -362,13 +369,19 @@ export async function getPublicTagBySlug(slug: string, now = new Date()): Promis
  */
 export async function searchPublishedPosts(input: SearchInput): Promise<SearchPage> {
   const prisma = getPrisma();
-  const query = input.query.trim();
+  const query = input.query.trim().slice(0, SEARCH_MAX_QUERY_CHARS);
+  const page = Math.min(Math.max(1, Math.trunc(input.page)), SEARCH_MAX_PAGE);
+  const pageSize = Math.min(Math.max(1, Math.trunc(input.pageSize)), SEARCH_MAX_PAGE_SIZE);
   if (!query) {
-    return { items: [], page: input.page, pageSize: input.pageSize, total: 0, pageCount: 0 };
+    return { items: [], page, pageSize, total: 0, pageCount: 0 };
   }
 
-  const offset = (input.page - 1) * input.pageSize;
-  const rows = await prisma.$queryRaw<SearchPostItem[]>(Prisma.sql`
+  const offset = (page - 1) * pageSize;
+  // 结果页与总数必须在同一个 RepeatableRead 快照内读取，否则并发发布/归档时
+  // 分页元数据与当前页数据可能来自不同时间点。SQL 仍全部参数化。
+  const [rows, countRows] = await prisma.$transaction(
+    async (tx) => {
+      const rows = await tx.$queryRaw<SearchPostItem[]>(Prisma.sql`
     WITH public_posts AS (
       SELECT
         p.id,
@@ -415,10 +428,10 @@ export async function searchPublishedPosts(input: SearchInput): Promise<SearchPa
     FROM public_posts
     WHERE rank > 0
     ORDER BY rank DESC, is_pinned DESC, published_at DESC, created_at DESC, id ASC
-    LIMIT ${input.pageSize} OFFSET ${offset}
+    LIMIT ${pageSize} OFFSET ${offset}
   `) as unknown as Array<Record<string, unknown>>;
 
-  const countRows = await prisma.$queryRaw<Array<{ total: number }>>(Prisma.sql`
+      const countRows = await tx.$queryRaw<Array<{ total: number }>>(Prisma.sql`
     WITH public_posts AS (
       SELECT p.id, p.title, p.summary, p.content, c.slug AS category_slug, c.name AS category_name
       FROM posts p
@@ -439,6 +452,15 @@ export async function searchPublishedPosts(input: SearchInput): Promise<SearchPa
           AND (strpos(lower(t.name), lower(${query})) > 0 OR strpos(lower(t.slug), lower(${query})) > 0)
       )
   `);
+
+      return [rows, countRows] as const;
+    },
+    {
+      isolationLevel: Prisma.TransactionIsolationLevel.RepeatableRead,
+      timeout: SEARCH_TRANSACTION_TIMEOUT_MS,
+      maxWait: SEARCH_TRANSACTION_MAX_WAIT_MS,
+    },
+  );
 
   const total = countRows[0]?.total ?? 0;
   const items = rows.map((row) => {
@@ -463,10 +485,10 @@ export async function searchPublishedPosts(input: SearchInput): Promise<SearchPa
 
   return {
     items,
-    page: input.page,
-    pageSize: input.pageSize,
+    page,
+    pageSize,
     total,
-    pageCount: total === 0 ? 0 : Math.ceil(total / input.pageSize),
+    pageCount: total === 0 ? 0 : Math.ceil(total / pageSize),
   };
 }
 

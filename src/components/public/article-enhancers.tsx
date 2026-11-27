@@ -1,6 +1,28 @@
 "use client";
 
+import DOMPurify from "dompurify";
 import { useEffect } from "react";
+
+/** Mermaid 输出是独立于正文的 SVG 边界：DOMPurify 先限制标签/属性/URI，再做 CSS 兜底。 */
+const SVG_SANITIZE_CONFIG = {
+  USE_PROFILES: { svg: true, svgFilters: true },
+  FORBID_TAGS: [
+    "script",
+    "foreignObject",
+    "iframe",
+    "object",
+    "embed",
+    "audio",
+    "video",
+    "source",
+    "track",
+    "form",
+    "input",
+    "button",
+    "a",
+  ],
+  FORBID_ATTR: ["href", "xlink:href", "src", "srcset", "ping", "formaction", "action"],
+};
 
 async function copyText(text: string): Promise<boolean> {
   try {
@@ -35,10 +57,40 @@ function setButtonStatus(button: HTMLButtonElement, text: string, original: stri
   }, 1600);
 }
 
-export function ArticleEnhancers() {
+function hasDangerousCss(value: string): boolean {
+  return /url\s*\(|expression\s*\(|@import|javascript:|behavior\s*:|binding\s*:|var\s*\(/i.test(value);
+}
+
+/**
+ * 独立的 SVG 安全边界。Mermaid strict 模式仍可能输出带链接/事件的 SVG，
+ * 不能直接把 result.svg 写进 innerHTML；这里只保留正常图形所需的结构。
+ */
+export function sanitizeMermaidSvg(svg: string): string {
+  const clean = DOMPurify.sanitize(svg, SVG_SANITIZE_CONFIG);
+  const container = document.createElement("div");
+  container.innerHTML = clean;
+
+  for (const style of Array.from(container.querySelectorAll("style"))) {
+    if (hasDangerousCss(style.textContent ?? "")) style.remove();
+  }
+  for (const element of Array.from(container.querySelectorAll("*"))) {
+    for (const attribute of Array.from(element.attributes)) {
+      const name = attribute.name.toLowerCase();
+      if (name.startsWith("on") || name === "href" || name === "xlink:href" || name === "src") {
+        element.removeAttribute(attribute.name);
+      } else if (name === "style" && hasDangerousCss(attribute.value)) {
+        element.removeAttribute(attribute.name);
+      }
+    }
+  }
+  return container.innerHTML;
+}
+
+export function ArticleEnhancers({ postKey }: { postKey: string }) {
   useEffect(() => {
     let cancelled = false;
     let rendering = false;
+    let rerenderRequested = false;
 
     const codeButtons = Array.from(document.querySelectorAll<HTMLButtonElement>("[data-copy-code]"));
     const codeHandlers: Array<() => void> = [];
@@ -64,7 +116,8 @@ export function ArticleEnhancers() {
         event.preventDefault();
         const target = document.getElementById(href.slice(1));
         target?.scrollIntoView({ behavior: "smooth", block: "start" });
-        history.replaceState(null, "", href);
+        // 保留 Next.js 写入的 history.state，避免影响客户端回退/前进。
+        history.replaceState(history.state, "", href);
         const url = `${location.origin}${location.pathname}${location.search}${href}`;
         void copyText(url).then((ok) => {
           if (!ok) anchor.title = "复制失败，可手动复制地址栏链接";
@@ -77,9 +130,14 @@ export function ArticleEnhancers() {
     const mermaidBlocks = Array.from(document.querySelectorAll<HTMLElement>("[data-mermaid]"));
     if (mermaidBlocks.length > 0) {
       let mermaid: typeof import("mermaid").default | undefined;
+      const renderId = postKey.replace(/[^A-Za-z0-9_-]/g, "") || "article";
       const renderAll = async () => {
-        if (rendering || cancelled) return;
+        if (rendering) {
+          rerenderRequested = true;
+          return;
+        }
         rendering = true;
+        rerenderRequested = false;
         try {
           if (!mermaid) mermaid = (await import("mermaid")).default;
           mermaid.initialize({
@@ -88,6 +146,8 @@ export function ArticleEnhancers() {
             theme: document.documentElement.classList.contains("dark") ? "dark" : "default",
             maxTextSize: 20_000,
             maxEdges: 500,
+            // Mermaid 12 以全局 htmlLabels 为准；关闭 HTML 标签，避免依赖 foreignObject。
+            htmlLabels: false,
             flowchart: { htmlLabels: false, useMaxWidth: true },
           });
           for (const [index, block] of mermaidBlocks.entries()) {
@@ -95,14 +155,16 @@ export function ArticleEnhancers() {
             const canvas = block.querySelector<HTMLElement>(".mermaid-canvas");
             const sourcePre = block.querySelector<HTMLPreElement>(".mermaid-source");
             const source = block.dataset.mermaid ?? "";
-            if (!canvas) continue;
+            if (!canvas || !source) continue;
             try {
-              const result = await mermaid.render(`mermaid-diagram-${index}`, source);
-              canvas.innerHTML = result.svg;
+              const result = await mermaid.render(`mermaid-${renderId}-${index}`, source);
+              // 旧文章/旧主题的异步结果不得污染当前 DOM。
+              if (cancelled || !canvas.isConnected) return;
+              canvas.innerHTML = sanitizeMermaidSvg(result.svg);
               canvas.setAttribute("aria-busy", "false");
-              result.bindFunctions?.(canvas);
             } catch (error) {
               console.error("Mermaid render failed", error);
+              if (cancelled || !canvas.isConnected) return;
               canvas.textContent = "流程图渲染失败，已显示源码。";
               canvas.setAttribute("aria-busy", "false");
               if (sourcePre) sourcePre.hidden = false;
@@ -110,6 +172,7 @@ export function ArticleEnhancers() {
           }
         } finally {
           rendering = false;
+          if (rerenderRequested && !cancelled) void renderAll();
         }
       };
 
@@ -131,7 +194,7 @@ export function ArticleEnhancers() {
       codeHandlers.forEach((remove) => remove());
       headingHandlers.forEach((remove) => remove());
     };
-  }, []);
+  }, [postKey]);
 
   return null;
 }

@@ -20,6 +20,11 @@ const {
   searchPublishedPosts,
   listPublicSitemapPosts,
 } = await import("@/server/db/posts");
+const {
+  SEARCH_MAX_PAGE,
+  SEARCH_MAX_PAGE_SIZE,
+  SEARCH_MAX_QUERY_CHARS,
+} = await import("@/server/db/posts");
 
 const prisma = getPrisma();
 const suffix = `pub-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
@@ -238,6 +243,24 @@ describe("中文子串搜索", () => {
   it("空查询返回空页，不泄漏任何文章", async () => {
     const result = await searchPublishedPosts({ query: "   ", page: 1, pageSize: 10 });
     expect(result).toMatchObject({ total: 0, pageCount: 0, items: [] });
+  });
+
+  it("分页与关键词在入口钳制，超大 page/pageSize 不会生成负 offset 或超大 LIMIT", async () => {
+    const clamped = await searchPublishedPosts({ query: `分页${suffix}`, page: 999_999, pageSize: 999 });
+    expect(clamped.page).toBe(SEARCH_MAX_PAGE);
+    expect(clamped.pageSize).toBe(SEARCH_MAX_PAGE_SIZE);
+    expect(clamped.items.length).toBeLessThanOrEqual(SEARCH_MAX_PAGE_SIZE);
+
+    const normalPage = await searchPublishedPosts({ query: `分页${suffix}`, page: 0, pageSize: 0 });
+    expect(normalPage.page).toBe(1);
+    expect(normalPage.pageSize).toBe(1);
+
+    const longQuery = await searchPublishedPosts({
+      query: "x".repeat(SEARCH_MAX_QUERY_CHARS + 50),
+      page: 1,
+      pageSize: 10,
+    });
+    expect(longQuery.total).toBe(0);
   });
 });
 

@@ -154,13 +154,14 @@ export default async function PostPage({ params }: { params: Promise<{ slug: str
             </details>
           ) : null}
 
-          {/* 服务端生成的 HTML 已经过 allowDangerousHtml=false、自定义 HAST 清洗与协议白名单；不使用 raw HTML / MDX。 */}
+          {/* 服务端生成的 HTML 已经过 allowDangerousHtml=false、rehype-sanitize 白名单与独立 SVG 边界；不使用 raw HTML / MDX。 */}
           <div className="article-body mt-6" dangerouslySetInnerHTML={{ __html: rendered.html }} />
-          <ArticleEnhancers />
+          {/* key 保证客户端从文章 A 切到 B 时先卸载旧副作用，避免旧异步 Mermaid/监听污染新文章。 */}
+          <ArticleEnhancers key={post.id} postKey={post.id} />
         </article>
 
         <aside className="hidden xl:block xl:sticky xl:top-20 self-start" aria-label="文章目录">
-          <ArticleToc items={rendered.toc} />
+          <ArticleToc key={post.id} items={rendered.toc} />
         </aside>
       </div>
     </div>

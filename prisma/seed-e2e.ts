@@ -85,6 +85,48 @@ const searchContent = [
   "在标题、摘要、正文、分类名与标签名中匹配同一关键词，并按权重排序。",
 ].join("\n");
 
+const navigationContent = [
+  "## 导航样本",
+  "",
+  "本页用于验证客户端路由切换后 Markdown 增强器的生命周期。",
+  "",
+  "### 目录与公式",
+  "",
+  "目录项应当随文章切换而重建：$a^2 + b^2 = c^2$。",
+  "",
+  "### 流程图",
+  "",
+  "```mermaid",
+  "graph LR",
+  "  A[文章 A] --> B[客户端路由]",
+  "  B --> C[文章 B]",
+  "```",
+  "",
+  "### 复制按钮",
+  "",
+  "```ts",
+  "const navigation = \"client\";",
+  "```",
+].join("\n");
+
+const hostileMermaidContent = [
+  "## 恶意 Mermaid 样本",
+  "",
+  "正常图表中的标签与 click 链接不得注入事件处理器或脚本。",
+  "",
+  "```mermaid",
+  "graph TD",
+  '  A["<img src=x onerror=window.__mermaidXss=1>"] --> B[安全节点]',
+  '  click A "javascript:window.__mermaidXss=2"',
+  "```",
+  "",
+  "```mermaid",
+  "%%{init: {'securityLevel': 'loose'}}%%",
+  "graph TD",
+  "  A --> B",
+  "```",
+].join("\n");
+
 async function upsertPost(input: {
   slug: string;
   title: string;
@@ -178,6 +220,26 @@ async function main() {
     status: "PUBLISHED",
     publishedAt: SECOND_PUBLISHED_AT,
     categoryId: notes.id,
+  });
+
+  await upsertPost({
+    slug: "e2e-knowledge-navigation",
+    title: "导航样本：Markdown、公式与复制",
+    summary: "用于验证客户端路由 A→B、后退、主题切换与 Mermaid 重渲染。",
+    content: navigationContent,
+    status: "PUBLISHED",
+    publishedAt: new Date("2026-11-17T00:00:00.000Z"),
+    categoryId: engineering.id,
+  });
+
+  await upsertPost({
+    slug: "e2e-mermaid-hostile",
+    title: "恶意 Mermaid：标签、click 与 init 指令",
+    summary: "用于验证真实浏览器中 Mermaid SVG 的清洗与 init 指令拒绝。",
+    content: hostileMermaidContent,
+    status: "PUBLISHED",
+    publishedAt: new Date("2026-11-16T00:00:00.000Z"),
+    categoryId: engineering.id,
   });
 
   await upsertPost({

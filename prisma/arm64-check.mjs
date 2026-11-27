@@ -43,9 +43,34 @@ async function expectReject(name, sql, params = []) {
 
 const client = new pg.Client({ connectionString, connectionTimeoutMillis: 5000 });
 
+const publishedContent = [
+  "## ARM64 安全渲染样本",
+  "",
+  "<script>alert('arm64-xss')</script>",
+  "",
+  "<img src=x onerror=\"window.__arm64Xss=1\">",
+  "",
+  "```mermaid",
+  "graph TD",
+  "  A[开始] --> B[结束]",
+  "```",
+  "",
+  "$$E=mc^2$$",
+  "",
+  "```ts",
+  "const answer: number = 42;",
+  "```",
+].join("\n");
+
 try {
   await client.connect();
   pass("数据库连接");
+
+  // 允许重复执行：清理上一次运行残留（包括未完成的发布样本）。
+  await client.query("DELETE FROM posts WHERE slug LIKE 'arm64-check-%'");
+  await client.query("DELETE FROM categories WHERE slug = 'arm64-check-cat'");
+  await client.query("DELETE FROM tags WHERE slug = 'arm64-check-tag'");
+  await client.query("DELETE FROM users WHERE email = 'arm64-check@example.com'");
 
   const one = await client.query("SELECT 1 AS one");
   pass("SELECT 1", `one=${one.rows[0].one}`);
@@ -100,6 +125,17 @@ try {
     fail("多表事务提交", `post_tags=${committed.rows[0].n}`);
   }
 
+  // 保留一篇 PUBLISHED 样本，供同一 job 的应用容器请求完整 Markdown 页面。
+  const published = await client.query(
+    `INSERT INTO posts (id, slug, title, summary, content, status, author_id, category_id, published_at, created_at, updated_at)
+     VALUES (gen_random_uuid(), 'arm64-check-published', 'ARM64 完整 Markdown 样本',
+             '公式、代码高亮、Mermaid 与危险 HTML 的 ARM64 真实页面验证。', $1,
+             'PUBLISHED', $2, $3, (now() AT TIME ZONE 'UTC'), now(), now())
+     RETURNING id`,
+    [publishedContent, user.rows[0].id, category.rows[0].id],
+  );
+  pass("发布样本写入", `id=${published.rows[0].id}`);
+
   // 事务回滚
   await client.query("BEGIN");
   await client.query(
@@ -146,13 +182,12 @@ try {
     [user.rows[0].id],
   );
 
-  // 清理本次检查写入的数据（保持可重复执行）
+  // 清理临时检查数据；PUBLISHED 样本保留给应用容器请求，CI 在页面验证后统一清理。
   await client.query("DELETE FROM post_tags WHERE post_id = $1", [post.rows[0].id]);
-  await client.query("DELETE FROM posts WHERE author_id = $1", [user.rows[0].id]);
-  await client.query("DELETE FROM categories WHERE id = $1", [category.rows[0].id]);
-  await client.query("DELETE FROM tags WHERE id = $1", [tag.rows[0].id]);
-  await client.query("DELETE FROM users WHERE id = $1", [user.rows[0].id]);
-  pass("清理检查数据");
+  await client.query("DELETE FROM posts WHERE author_id = $1 AND slug <> 'arm64-check-published'", [
+    user.rows[0].id,
+  ]);
+  pass("清理检查数据", "保留 arm64-check-published");
 } catch (error) {
   fail("检查流程异常", error);
 } finally {
