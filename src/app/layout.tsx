@@ -1,7 +1,5 @@
 import type { Metadata } from "next";
 import "katex/dist/katex.min.css";
-import { SiteFooter } from "@/components/site-footer";
-import { SiteHeader } from "@/components/site-header";
 import { ThemeProvider } from "@/components/theme-provider";
 import "./globals.css";
 
@@ -17,9 +15,7 @@ export default function RootLayout({ children }: { children: React.ReactNode }) 
     <html lang="zh-CN" suppressHydrationWarning>
       <body className="min-h-dvh antialiased">
         <ThemeProvider>
-          <SiteHeader />
-          <main className="w-full">{children}</main>
-          <SiteFooter />
+          <div className="flex min-h-dvh flex-col">{children}</div>
         </ThemeProvider>
       </body>
     </html>

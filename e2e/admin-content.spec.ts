@@ -1,0 +1,227 @@
+import { mkdirSync } from "node:fs";
+import { expect, test, type Page } from "@playwright/test";
+import { Client } from "pg";
+
+test.describe.configure({ mode: "serial" });
+test.setTimeout(120_000);
+
+const SHOT_DIR = "docs/p1-08-09/screenshots";
+const ADMIN_EMAIL = "admin@e2e.local";
+const ADMIN_PASSWORD = "Admin-Test-2026x";
+const suffix = `${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
+const SLUG = `e2e-admin-content-${suffix}`;
+
+test.beforeAll(() => {
+  mkdirSync(SHOT_DIR, { recursive: true });
+});
+
+async function expectMermaidRendered(page: Page) {
+  // 全屏/切换主题会触发 React 重放服务端 HTML，Mermaid 必须能重新渲染；
+  // 该断言防止“正在加载流程图…”再次成为最终截图状态。
+  await page.waitForFunction(() => {
+    const bodies = Array.from(document.querySelectorAll(".article-body"));
+    return (
+      bodies.length > 0 &&
+      bodies.some((body) => !!body.querySelector("svg")) &&
+      bodies.every((body) => !body.textContent?.includes("正在加载流程图"))
+    );
+  }, { timeout: 45_000 });
+}
+
+async function login(page: Page) {
+  await page.goto("/admin");
+  await expect(page).toHaveURL(/\/login/);
+  await page.getByLabel("邮箱").fill(ADMIN_EMAIL);
+  await page.getByLabel("密码").fill(ADMIN_PASSWORD);
+  await page.getByRole("button", { name: "登录", exact: true }).click();
+  await expect(page).toHaveURL(/\/admin$/);
+}
+
+test("文章管理、Markdown 编辑、自动保存、发布、归档与恢复", async ({ page }) => {
+  await page.setViewportSize({ width: 1440, height: 960 });
+  await login(page);
+  await expect(page.getByRole("heading", { name: /你好/ })).toBeVisible();
+  await page.screenshot({ path: `${SHOT_DIR}/dashboard-desktop.png`, fullPage: true });
+
+  await page.goto("/admin/posts");
+  await expect(page.getByRole("heading", { name: "文章管理" })).toBeVisible();
+  await expect(page.locator("table tbody tr").first()).toBeVisible();
+  await page.screenshot({ path: `${SHOT_DIR}/posts-desktop-light.png`, fullPage: true });
+
+  await page.goto("/admin/posts/new");
+  await page.fill("#post-title", "P1-08 验收：Markdown 编辑与实时预览");
+  await page.fill("#post-slug", SLUG);
+  await page.fill("#post-summary", "真实数据库中的 P1-08/P1-09 验收文章。");
+  await page.selectOption("#post-category", { label: "工程实践" });
+  await page.getByRole("button", { name: "Markdown", exact: true }).click();
+  const firstContent = [
+    "## 验收范围",
+    "",
+    "- 草稿保存",
+    "- 自动保存",
+    "- 实时预览",
+    "- 发布、归档与恢复",
+    "",
+    "```mermaid",
+    "flowchart LR",
+    "  A[草稿] --> B[发布]",
+    "```",
+    "",
+    "```ts",
+    "const safe = true;",
+    "```",
+  ].join("\n");
+  await page.fill('textarea[aria-label="Markdown 源码"]', firstContent);
+  await expect(page.locator(".article-body h2")).toContainText("验收范围", { timeout: 30_000 });
+
+  await page.getByRole("button", { name: "保存草稿" }).first().click();
+  await expect(page).toHaveURL(/\/admin\/posts\/[0-9a-f-]{36}$/, { timeout: 30_000 });
+  await expect(page.getByText(/已保存 \d{2}:\d{2}/)).toBeVisible();
+
+  const autosaveContent = `${firstContent}\n\n自动保存标记 ${suffix}`;
+  await page.fill('textarea[aria-label="Markdown 源码"]', autosaveContent);
+  await expect(page.getByText("有未保存更改")).toBeVisible();
+
+  const dbUrl = process.env.DATABASE_URL;
+  if (!dbUrl) throw new Error("E2E 需要 DATABASE_URL");
+  const db = new Client({ connectionString: dbUrl });
+  await db.connect();
+  try {
+    let persisted = false;
+    for (let attempt = 0; attempt < 20; attempt += 1) {
+      const result = await db.query<{ content: string }>("select content from posts where slug=$1", [SLUG]);
+      if (result.rows[0]?.content.includes(`自动保存标记 ${suffix}`)) {
+        persisted = true;
+        break;
+      }
+      await new Promise((resolve) => setTimeout(resolve, 250));
+    }
+    expect(persisted).toBe(true);
+  } finally {
+    await db.end().catch(() => {});
+  }
+
+  await page.getByRole("button", { name: "发布文章" }).first().click();
+  await expect(page.getByText("已发布", { exact: true }).first()).toBeVisible({ timeout: 30_000 });
+  await expect(page.getByRole("button", { name: "更新发布" })).toBeVisible();
+
+  const publicResponse = await page.request.get(`/posts/${SLUG}`);
+  expect(publicResponse.status()).toBe(200);
+  const publicHtml = await publicResponse.text();
+  expect(publicHtml).toContain(`P1-08 验收`);
+
+  await page.screenshot({ path: `${SHOT_DIR}/editor-desktop-light.png`, fullPage: true });
+
+  await page.getByRole("button", { name: "全屏编辑" }).click();
+  await expect(page.locator(".fixed.inset-0").first()).toBeVisible();
+  await expectMermaidRendered(page);
+  await page.screenshot({ path: `${SHOT_DIR}/editor-fullscreen-light.png`, fullPage: false });
+  await page.keyboard.press("Escape");
+
+  await page.getByRole("button", { name: /切换到深色主题/ }).first().click();
+  await expect(page.locator("html")).toHaveClass(/dark/);
+  await expectMermaidRendered(page);
+  await page.screenshot({ path: `${SHOT_DIR}/editor-desktop-dark.png`, fullPage: true });
+
+  await page.getByRole("button", { name: /切换到浅色主题/ }).first().click();
+  await page.setViewportSize({ width: 390, height: 844 });
+  await page.getByRole("tab", { name: "预览" }).click();
+  await expect(page.getByRole("tab", { name: "预览" })).toHaveAttribute("aria-selected", "true");
+  await expectMermaidRendered(page);
+  await page.screenshot({ path: `${SHOT_DIR}/editor-mobile-light.png`, fullPage: false });
+  await page.locator(".article-body").scrollIntoViewIfNeeded();
+  await page.screenshot({ path: `${SHOT_DIR}/editor-mobile-preview.png`, fullPage: false });
+  await page.setViewportSize({ width: 1440, height: 960 });
+
+  page.once("dialog", (dialog) => dialog.accept());
+  await page.getByRole("button", { name: "归档" }).first().click();
+  await expect(page.getByText("已归档", { exact: true }).first()).toBeVisible();
+  expect((await page.request.get(`/posts/${SLUG}`)).status()).toBe(404);
+
+  await page.getByRole("button", { name: "恢复发布" }).first().click();
+  await expect(page.getByText("已发布", { exact: true }).first()).toBeVisible();
+  expect((await page.request.get(`/posts/${SLUG}`)).status()).toBe(200);
+
+  page.once("dialog", (dialog) => dialog.accept());
+  await page.getByRole("button", { name: "归档" }).first().click();
+  await expect(page.getByText("已归档", { exact: true }).first()).toBeVisible();
+
+  await page.goto("/admin/audit");
+  await expect(page.getByRole("heading", { name: "操作审计" })).toBeVisible();
+  await expect(page.getByText("content.post.archive").first()).toBeVisible();
+  await page.screenshot({ path: `${SHOT_DIR}/audit-desktop.png`, fullPage: true });
+});
+
+test("Markdown 预览接口要求管理员会话、CSRF 与同源，并清洗恶意 HTML", async ({ page, browser }) => {
+  await login(page);
+  await page.goto("/admin/posts/new");
+  const baseURL = test.info().project.use.baseURL ?? "http://127.0.0.1:3000";
+  const csrf = await page.locator('input[name="csrfToken"]').first().inputValue();
+  const payload = { content: "## 安全预览\n\n<script>window.__xss=1</script><img src=x onerror=alert(1)>" };
+
+  const noToken = await page.request.post("/api/admin/markdown/preview", {
+    data: payload,
+    headers: { origin: baseURL },
+  });
+  expect(noToken.status()).toBe(403);
+
+  const anonymous = await browser.newContext();
+  const anonymousPage = await anonymous.newPage();
+  const noSession = await anonymousPage.request.post("/api/admin/markdown/preview", {
+    data: payload,
+    headers: { origin: baseURL, "x-csrf-token": csrf },
+  });
+  expect(noSession.status()).toBe(401);
+  await anonymous.close();
+
+  const valid = await page.request.post("/api/admin/markdown/preview", {
+    data: payload,
+    headers: { origin: baseURL, "x-csrf-token": csrf },
+  });
+  expect(valid.status()).toBe(200);
+  const body = (await valid.json()) as { html: string };
+  expect(body.html).toContain("安全预览");
+  expect(body.html).not.toContain("<script");
+  expect(body.html).not.toContain("onerror");
+});
+
+test("分类与标签后台创建、保存和删除", async ({ page }) => {
+  await page.setViewportSize({ width: 1440, height: 960 });
+  await login(page);
+
+  await page.goto("/admin/categories");
+  await page.fill("#new-category-name", `E2E 分类 ${suffix}`);
+  await page.fill("#new-category-slug", `e2e-category-${suffix}`);
+  await page.fill("#new-category-description", "P1-08/P1-09 分类验收");
+  await page.getByRole("button", { name: "创建分类" }).click();
+  await expect(page.getByText("已保存。")).toBeVisible();
+  const categoryRow = page.getByTestId("taxonomy-row").filter({ hasText: `E2E 分类 ${suffix}` });
+  await expect(categoryRow).toBeVisible();
+  await page.screenshot({ path: `${SHOT_DIR}/categories-desktop.png`, fullPage: true });
+  page.once("dialog", (dialog) => dialog.accept());
+  await categoryRow.getByRole("button", { name: "删除" }).click();
+  await expect(page.getByText("已删除。")).toBeVisible();
+
+  await page.goto("/admin/tags");
+  await page.fill("#new-tag-name", `E2E 标签 ${suffix}`);
+  await page.fill("#new-tag-slug", `e2e-tag-${suffix}`);
+  await page.getByRole("button", { name: "创建标签" }).click();
+  await expect(page.getByText("已保存。")).toBeVisible();
+  const tagRow = page.getByTestId("taxonomy-row").filter({ hasText: `E2E 标签 ${suffix}` });
+  await expect(tagRow).toBeVisible();
+  await page.screenshot({ path: `${SHOT_DIR}/tags-desktop.png`, fullPage: true });
+  page.once("dialog", (dialog) => dialog.accept());
+  await tagRow.getByRole("button", { name: "删除" }).click();
+  await expect(page.getByText("已删除。")).toBeVisible();
+});
+
+test("文章列表与编辑器移动端独立布局", async ({ browser }) => {
+  const ctx = await browser.newContext({ viewport: { width: 390, height: 844 } });
+  const page = await ctx.newPage();
+  await login(page);
+  await page.goto("/admin/posts");
+  await expect(page.locator("details summary")).toContainText("菜单");
+  await expect(page.locator("table").first()).toBeHidden();
+  await page.screenshot({ path: `${SHOT_DIR}/posts-mobile-light.png`, fullPage: true });
+  await ctx.close();
+});

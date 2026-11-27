@@ -27,6 +27,9 @@ function createClient(): PrismaClient {
 
   const adapter = new PrismaPg({
     connectionString,
+    // Prisma 的 PostgreSQL driver adapter 会把 timestamptz 的当地时间规范化为 +00:00。
+    // 数据库会话必须固定 UTC，否则在非 UTC 的服务器时区下会读写都偏移。
+    options: "-c timezone=UTC",
     max: 5,
     connectionTimeoutMillis: 5000,
     idleTimeoutMillis: 30_000,

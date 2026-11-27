@@ -17,7 +17,11 @@ if (!new URL(connectionString).pathname.toLowerCase().includes("test")) {
   process.exit(1);
 }
 
-const prisma = new PrismaClient({ adapter: new PrismaPg({ connectionString, max: 2 }) });
+// 与运行时连接保持一致，固定数据库会话为 UTC；driver adapter 会把
+// timestamptz 的当地时间规范化为 +00:00，非 UTC 会话会造成读写偏移。
+const prisma = new PrismaClient({
+  adapter: new PrismaPg({ connectionString, options: "-c timezone=UTC", max: 2 }),
+});
 const AUTHOR_EMAIL = "author@e2e.local";
 const PUBLISHED_AT = new Date("2026-11-20T00:00:00.000Z");
 const SECOND_PUBLISHED_AT = new Date("2026-11-18T00:00:00.000Z");
