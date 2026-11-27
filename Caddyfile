@@ -8,9 +8,18 @@
 }
 
 :8000 {
-	# 就绪检查仅限内部：公网入口直接 404，避免暴露数据库状态
+	# readiness 在任何 Host 下都不经 Caddy 暴露；只允许容器内应用直连。
 	@readyz path /api/readyz /api/readyz/*
 	respond @readyz 404
+
+	# 健康检查只允许内部回环访问。公网 Host（Cloudflare Tunnel 回源）对四个路径
+	# 及其子路径直接 404，不能依赖 Next.js 默认 404，也不能暴露数据库 readiness。
+	# Caddy 上游 health_uri、部署脚本和容器内探测使用回环 Host，不受此规则影响。
+	@public_health {
+		path /api/healthz /api/healthz/* /api/readyz /api/readyz/* /healthz /healthz/* /readyz /readyz/*
+		host blog.synapseai.dpdns.org
+	}
+	respond @public_health 404
 
 	encode zstd gzip
 

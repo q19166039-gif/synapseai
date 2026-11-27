@@ -9,6 +9,7 @@ export function SiteFooter() {
           <Link href="/posts" className="hover:text-sky-700 dark:hover:text-sky-300">文章</Link>
           <Link href="/categories" className="hover:text-sky-700 dark:hover:text-sky-300">分类</Link>
           <Link href="/tags" className="hover:text-sky-700 dark:hover:text-sky-300">标签</Link>
+          <Link href="/rss.xml" className="hover:text-sky-700 dark:hover:text-sky-300">RSS</Link>
           <Link href="/sitemap.xml" className="hover:text-sky-700 dark:hover:text-sky-300">Sitemap</Link>
         </div>
       </div>

@@ -109,19 +109,27 @@ fi
 require_production_digest_refs "$IMAGE_REF" "$MIGRATE_IMAGE"
 
 DEPLOY_COMMIT="${APP_COMMIT:-${MANIFEST_COMMIT:-}}"
+MANIFEST_CI_URL=""
 if [ -n "$MANIFEST" ]; then
   MANIFEST_APP="$(MANIFEST_JSON="$(cat "$MANIFEST")" python3 -c 'import json,os;print(json.loads(os.environ["MANIFEST_JSON"]).get("commit",""))')"
   DEPLOY_COMMIT="${DEPLOY_COMMIT:-$MANIFEST_APP}"
-  verify_release_manifest "$MANIFEST" "$APP_IMAGE_DIGEST" "$MIGRATE_IMAGE_DIGEST" "$DEPLOY_COMMIT" >/dev/null \
-    || die "发布清单校验失败（应用/迁移镜像与 commit 不对应）"
-  log "发布清单校验通过：$MANIFEST"
+  MANIFEST_CI_URL="$(verify_release_manifest "$MANIFEST" "$APP_IMAGE_DIGEST" "$MIGRATE_IMAGE_DIGEST" "$DEPLOY_COMMIT")" \
+    || die "发布清单校验失败（应用/迁移镜像、commit 或 ciRunUrl 不对应）"
+  log "发布清单校验通过：$MANIFEST（CI=$MANIFEST_CI_URL）"
 fi
 
 [ -n "$DEPLOY_COMMIT" ] || die "无法确定部署 commit（缺少镜像 revision 标签与 manifest）"
 
-# --- 2. CI 门禁 ---
-CI_URL="$(verify_ci_success "$DEPLOY_COMMIT")" || die "commit $DEPLOY_COMMIT 未通过 CI，拒绝部署"
-log "CI 运行: $CI_URL"
+# --- 2. CI 门禁：严格使用清单声明的 run，不再用同 commit 的任意成功 run 替代 ---
+if [ -n "$MANIFEST_CI_URL" ]; then
+  verify_manifest_ci_run "$MANIFEST" "$DEPLOY_COMMIT" "$MANIFEST_CI_URL" \
+    || die "发布清单 artifact 与 CI run 校验失败"
+  CI_URL="$MANIFEST_CI_URL"
+  log "CI 运行（来自发布清单 artifact）: $CI_URL"
+else
+  CI_URL="$(verify_ci_success "$DEPLOY_COMMIT")" || die "commit $DEPLOY_COMMIT 未通过 CI，拒绝部署"
+  log "CI 运行（无清单回退校验）: $CI_URL"
+fi
 
 # --- 3. 整个事务内固定镜像变量（R10/R12/R19）---
 # 目标镜像只通过当前进程环境变量传递给 compose，**验收前不写 images.env**：
@@ -221,7 +229,14 @@ log "运行镜像 ID 校验通过: $RUNNING_ID"
 
 # --- 9. 验收通过后才更新正式版本记录（R19）---
 persist_images "$APP_IMAGE" "$APP_IMAGE_DIGEST" "$MIGRATE_IMAGE" "$MIGRATE_IMAGE_DIGEST"
-write_release "$APP_IMAGE" "$APP_IMAGE_DIGEST" "$DEPLOY_COMMIT" "$CI_URL" "$MIGRATE_IMAGE" "$MIGRATE_IMAGE_DIGEST"
+MANIFEST_PATH=""
+MANIFEST_SHA=""
+if [ -n "$MANIFEST" ]; then
+  MANIFEST_PATH="$(publish_release_manifest "$MANIFEST" "$DEPLOY_COMMIT")" || die "保存当前发布清单失败"
+  MANIFEST_SHA="$(sha256sum "$MANIFEST_PATH" | awk '{print $1}')"
+  log "当前发布清单已原子更新: $MANIFEST_PATH"
+fi
+write_release "$APP_IMAGE" "$APP_IMAGE_DIGEST" "$DEPLOY_COMMIT" "$CI_URL" "$MIGRATE_IMAGE" "$MIGRATE_IMAGE_DIGEST" "$MANIFEST_PATH" "$MANIFEST_SHA"
 MIGRATION_STATE="applied"
 set_state SUCCESS "completed" "部署成功"
 log "部署完成"

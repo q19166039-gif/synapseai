@@ -1,0 +1,13 @@
+[Unit]
+Description=Run SynapseAI backup daily at 03:20 UTC (11:20 Asia/Shanghai)
+Documentation=https://github.com/q19166039-gif/synapseai/blob/main/docs/BACKUP_RESTORE.md
+
+[Timer]
+OnCalendar=*-*-* 03:20:00 UTC
+Persistent=true
+RandomizedDelaySec=300
+AccuracySec=1min
+Unit=synapseai-backup.service
+
+[Install]
+WantedBy=timers.target

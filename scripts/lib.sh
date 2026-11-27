@@ -16,6 +16,9 @@ DEPLOY_LOCK="${DEPLOY_LOCK:-/var/lock/synapseai-deploy.lock}"
 HEALTH_URL="${HEALTH_URL:-http://127.0.0.1:8000/api/healthz}"
 GH_API="${GH_API:-https://api.github.com}"
 DEPLOY_ENV="${DEPLOY_ENV:-production}"
+MANIFEST_DIR="${MANIFEST_DIR:-$STATE_DIR/manifests}"
+CURRENT_MANIFEST_FILE="${CURRENT_MANIFEST_FILE:-$STATE_DIR/release-manifest.json}"
+LEGACY_MANIFEST_FILE="${LEGACY_MANIFEST_FILE:-release-manifest.json}"
 # CI 演练模式：允许使用本地已加载镜像并跳过远端门禁（仅 GITHUB_ACTIONS 或显式 --test-mode 可用）
 DEPLOY_TEST_MODE="${DEPLOY_TEST_MODE:-0}"
 
@@ -51,15 +54,44 @@ assert_test_mode_allowed() {
 
 acquire_lock() {
   require_cmd flock
-  exec 9>"$DEPLOY_LOCK" || die "无法打开部署锁 $DEPLOY_LOCK"
+  local owner mode uid
+  mkdir -p "$(dirname "$DEPLOY_LOCK")"
+  if [ -e "$DEPLOY_LOCK" ] || [ -L "$DEPLOY_LOCK" ]; then
+    [ -f "$DEPLOY_LOCK" ] && [ ! -L "$DEPLOY_LOCK" ] || die "部署锁不是普通文件或为符号链接：$DEPLOY_LOCK（不自动删除，请人工确认）"
+    owner="$(stat -c '%u' "$DEPLOY_LOCK")"
+    mode="$(stat -c '%a' "$DEPLOY_LOCK")"
+    uid="$(id -u)"
+    if [ "$owner" != "$uid" ]; then
+      die "部署锁所有者(uid=$owner)与当前运行用户(uid=$uid)不一致：$DEPLOY_LOCK；先确认没有活动部署进程，再人工修正所有者/权限，禁止盲目删除"
+    fi
+    # 允许 600/660；其他模式视为历史漂移，由所有者收紧为 600。
+    if [ "$mode" != "600" ] && [ "$mode" != "660" ]; then
+      chmod 600 "$DEPLOY_LOCK" || die "无法收紧部署锁权限：$DEPLOY_LOCK"
+    fi
+  fi
+  umask 077
+  # >> 不截断其他进程可能仍在使用的锁文件；拿到 flock 后才写入状态。
+  exec 9>>"$DEPLOY_LOCK" || die "无法打开部署锁 $DEPLOY_LOCK"
   flock -n 9 || die "已有部署/回滚正在执行（部署锁被占用）"
+  owner="$(stat -c '%u' "$DEPLOY_LOCK")"
+  [ "$owner" = "$(id -u)" ] || die "部署锁在打开后被其他用户替换/持有：$DEPLOY_LOCK"
+  chmod 600 "$DEPLOY_LOCK" 2>/dev/null || die "无法设置部署锁权限 600：$DEPLOY_LOCK"
+  log "部署锁已获取：$DEPLOY_LOCK（owner=$(id -un), mode=600）"
 }
 
 gh_token() {
   if [ -n "${GH_TOKEN:-}" ]; then printf '%s' "$GH_TOKEN"; return 0; fi
   local f="${GH_TOKEN_FILE:-$HOME/.config/synapseai/gh-token}"
-  [ -r "$f" ] || die "缺少 GitHub token：设置 GH_TOKEN 或写入 $f（只需读仓库权限）"
-  tr -d '\r\n' < "$f"
+  if [ -r "$f" ]; then tr -d '\r\n' < "$f"; return 0; fi
+  # 大阪生产把只读 CI token 放在 /opt/synapseai/github.env（变量名 GITHUB_TOKEN）；
+  # 只抽取该变量，不 source 整个文件，避免意外执行其他内容。
+  local env_file="${GH_TOKEN_ENV_FILE:-github.env}"
+  if [ -r "$env_file" ]; then
+    local token
+    token="$(sed -n 's/^GITHUB_TOKEN=//p' "$env_file" | head -n1 | tr -d '\r\n')"
+    if [ -n "$token" ]; then printf '%s' "$token"; return 0; fi
+  fi
+  die "缺少 GitHub token：设置 GH_TOKEN、写入 $f，或提供只读 token 文件 $env_file"
 }
 
 gh_get() { # $1=API path
@@ -168,29 +200,35 @@ print(ok[0]["html_url"])
 PY
 }
 
-# --- 发布清单（R10/R20）：appDigest / migrateDigest / commit 三者必须齐全且互相对应 ---
-# 缺任一字段都失败：不允许「只有应用 digest、迁移镜像靠标签猜」的清单通过。
-verify_release_manifest() { # $1=manifest json path $2=app digest $3=migrate digest $4=commit
+# --- 发布清单（R10/R20 + P1-11）：commit / CI run / 两个 digest 必须来自同一份清单 ---
+# 输出 manifest 中的 ciRunUrl（生产必须非空），供 release.json 原样记录。
+verify_release_manifest() { # $1=manifest path $2=app digest $3=migrate digest $4=commit
   local manifest="$1" app_digest="$2" migrate_digest="$3" commit="$4"
   [ -r "$manifest" ] || die "发布清单不可读：$manifest"
-  MANIFEST_JSON="$(cat "$manifest")" python3 - "$app_digest" "$migrate_digest" "$commit" <<'PY'
+  MANIFEST_JSON="$(cat "$manifest")" MANIFEST_TEST_MODE="$DEPLOY_TEST_MODE" \
+    python3 - "$app_digest" "$migrate_digest" "$commit" "$REPO_SLUG" <<'PY'
 import json, os, re, sys
-app, migrate, commit = sys.argv[1:4]
+app, migrate, commit, repo = sys.argv[1:5]
 data = json.loads(os.environ["MANIFEST_JSON"])
+test_mode = os.environ.get("MANIFEST_TEST_MODE") == "1"
 if not isinstance(data, dict):
     print("发布清单根节点必须是对象", file=sys.stderr)
     sys.exit(4)
 
 SHA256 = re.compile(r"^sha256:[0-9a-f]{64}$")
+RUN_URL = re.compile(rf"^https://github\.com/{re.escape(repo)}/actions/runs/[0-9]+$")
 
 def norm(value):
     text = "" if value is None else str(value)
     return text.split("@")[-1]
 
 errors = []
-for field in ("appDigest", "migrateDigest", "commit"):
+required = ["appDigest", "migrateDigest", "commit"]
+if not test_mode:
+    required.append("ciRunUrl")
+for field in required:
     if field not in data or data[field] in (None, ""):
-        errors.append(f"发布清单缺少 {field}（必须同时包含 appDigest / migrateDigest / commit）")
+        errors.append(f"发布清单缺少 {field}（必须同时包含 appDigest / migrateDigest / commit / ciRunUrl）")
 if not errors:
     if not SHA256.match(str(data["appDigest"])):
         errors.append(f"appDigest 不是完整 sha256 digest：{data['appDigest']}")
@@ -204,12 +242,116 @@ if not errors:
         errors.append(f"清单迁移镜像 digest 不一致：{data['migrateDigest']} != {migrate}")
     if str(data["commit"]) != commit:
         errors.append(f"清单 commit 不一致：{data['commit']} != {commit}")
+    ci = str(data.get("ciRunUrl") or "")
+    if ci and not RUN_URL.match(ci):
+        errors.append(f"ciRunUrl 不是本仓库的 run 地址：{ci}")
 
 if errors:
     for e in errors: print(e, file=sys.stderr)
     sys.exit(4)
-print("manifest-ok")
+print(str(data.get("ciRunUrl") or ""))
 PY
+}
+
+# 清单必须确实来自它声称的 CI run：查询 run 元数据，并下载该 run 的 manifest artifact
+# 与本文件做语义比对。生产严格校验；--test-mode 演练跳过网络与 artifact。
+verify_manifest_ci_run() { # $1=manifest path $2=commit $3=ci url
+  local manifest="$1" commit="$2" ci_url="$3" run_id run_json artifacts_json archive_url tmpdir
+  if [ "$DEPLOY_TEST_MODE" = "1" ]; then return 0; fi
+  [ -n "$ci_url" ] || die "生产部署清单缺少 ciRunUrl"
+  run_id="${ci_url##*/}"
+  case "$ci_url" in
+    "https://github.com/$REPO_SLUG/actions/runs/"*) : ;;
+    *) die "ciRunUrl 不属于 $REPO_SLUG：$ci_url" ;;
+  esac
+  case "$run_id" in *[!0-9]*|"") die "ciRunUrl 中 run id 非法：$ci_url" ;; esac
+
+  run_json="$(gh_get "/repos/$REPO_SLUG/actions/runs/$run_id")" || die "无法读取发布 CI run：$ci_url"
+  RUN_JSON="$run_json" python3 - "$commit" "$run_id" <<'PY'
+import json, os, sys
+commit, run_id = sys.argv[1:3]
+r = json.loads(os.environ["RUN_JSON"])
+errors = []
+if str(r.get("id")) != run_id: errors.append(f"run id 不一致：{r.get('id')} != {run_id}")
+if r.get("name") != "pipeline": errors.append(f"不是 pipeline workflow：{r.get('name')}")
+if r.get("head_sha") != commit: errors.append(f"CI run commit 不一致：{r.get('head_sha')} != {commit}")
+if r.get("head_branch") != "main": errors.append(f"CI run 不是 main：{r.get('head_branch')}")
+if r.get("event") not in {"push", "workflow_dispatch"}: errors.append(f"CI run 事件不受支持：{r.get('event')}")
+if r.get("status") != "completed" or r.get("conclusion") != "success":
+    errors.append(f"CI run 未成功：status={r.get('status')} conclusion={r.get('conclusion')}")
+if errors:
+    for e in errors: print(e, file=sys.stderr)
+    sys.exit(5)
+print("ci-run-ok")
+PY
+
+  artifacts_json="$(gh_get "/repos/$REPO_SLUG/actions/runs/$run_id/artifacts?per_page=100")" \
+    || die "无法读取发布 CI run 的 artifacts"
+  archive_url="$(ARTIFACTS_JSON="$artifacts_json" python3 - "$commit" <<'PY'
+import json, os, sys
+commit = sys.argv[1]
+data = json.loads(os.environ["ARTIFACTS_JSON"])
+for a in data.get("artifacts", []):
+    if a.get("name") == f"release-manifest-{commit}" and not a.get("expired"):
+        print(a.get("archive_download_url") or "")
+        sys.exit(0)
+print("未找到本 run 的 release-manifest artifact", file=sys.stderr)
+sys.exit(6)
+PY
+)" || die "发布 CI run 中没有有效的 release-manifest artifact"
+  [ -n "$archive_url" ] || die "release-manifest artifact 下载地址为空"
+
+  tmpdir="$(mktemp -d)"
+  curl -fsSL --max-time 60 \
+    -H "Authorization: Bearer $(gh_token)" \
+    -H "Accept: application/vnd.github+json" \
+    -o "$tmpdir/manifest.zip" "$archive_url" \
+    || { rm -rf "$tmpdir"; die "下载 release-manifest artifact 失败"; }
+  MANIFEST_PATH="$manifest" ZIP_PATH="$tmpdir/manifest.zip" python3 - <<'PY'
+import json, os, sys, zipfile
+local = json.load(open(os.environ["MANIFEST_PATH"], encoding="utf-8"))
+with zipfile.ZipFile(os.environ["ZIP_PATH"]) as z:
+    names = [n for n in z.namelist() if n.endswith("release-manifest.json")]
+    if len(names) != 1:
+        print(f"artifact 中 release-manifest.json 数量异常：{names}", file=sys.stderr)
+        sys.exit(7)
+    artifact = json.loads(z.read(names[0]))
+if artifact != local:
+    print("本地发布清单与 CI run artifact 不一致；禁止以其他 run 的清单替代", file=sys.stderr)
+    sys.exit(7)
+print("manifest-artifact-ok")
+PY
+  rm -rf "$tmpdir"
+}
+
+# 成功部署后原子更新：每次部署的清单、当前固定名清单、兼容旧固定名。
+publish_release_manifest() { # $1=manifest path $2=commit
+  local manifest="$1" commit="$2" normalized base current legacy
+  [ -r "$manifest" ] || die "无法保存发布清单：$manifest 不存在"
+  mkdir -p "$MANIFEST_DIR"
+  chmod 700 "$MANIFEST_DIR" 2>/dev/null || true
+  normalized="$(mktemp "$MANIFEST_DIR/.manifest.XXXXXX")"
+  MANIFEST_JSON="$(cat "$manifest")" python3 > "$normalized" <<'PY'
+import json, os
+print(json.dumps(json.loads(os.environ["MANIFEST_JSON"]), indent=2, ensure_ascii=False, sort_keys=True))
+PY
+  chmod 600 "$normalized"
+  base="$MANIFEST_DIR/release-manifest-$commit.json"
+  mv "$normalized" "$base"
+  current="$CURRENT_MANIFEST_FILE"
+  mkdir -p "$(dirname "$current")"
+  cp "$base" "$current.XXXXXX"
+  chmod 600 "$current.XXXXXX"
+  mv "$current.XXXXXX" "$current"
+  # 兼容既有服务器约定：根目录固定名过去指向旧版本，成功后一并原子刷新。
+  legacy="$LEGACY_MANIFEST_FILE"
+  if [ "$DEPLOY_ENV" = "production" ] || [ -e "$legacy" ]; then
+    mkdir -p "$(dirname "$legacy")"
+    cp "$base" "$legacy.XXXXXX"
+    chmod 600 "$legacy.XXXXXX"
+    mv "$legacy.XXXXXX" "$legacy"
+  fi
+  printf '%s' "$base"
 }
 
 # 生产（非演练）必须使用完整 digest 引用；标签只允许在 CI 演练里出现
@@ -412,29 +554,50 @@ images_env_value() { # $1=key
 }
 
 # 原子写入发布状态（保留 current 与 previous，均记录引用与 digest）
-write_release() { # $1=app ref $2=app digest $3=commit $4=ci_url $5=migrate ref $6=migrate digest
-  local image="$1" digest="$2" commit="$3" ci_url="$4" mig_ref="${5:-}" mig_digest="${6:-}" prev_json tmp
+write_release() { # $1=app ref $2=app digest $3=commit $4=ci_url $5=migrate ref $6=migrate digest [$7=manifest path $8=manifest sha256]
+  local image="$1" digest="$2" commit="$3" ci_url="$4" mig_ref="${5:-}" mig_digest="${6:-}" manifest_path="${7:-}" manifest_sha="${8:-}" prev_json tmp
   mkdir -p "$STATE_DIR"
   chmod 700 "$STATE_DIR" 2>/dev/null || true
   prev_json="$(read_release)"
   tmp="$(mktemp "$STATE_DIR/release.XXXXXX")"
-  PREV_JSON="$prev_json" python3 - "$image" "$digest" "$commit" "$ci_url" "$mig_ref" "$mig_digest" > "$tmp" <<'PY'
-import datetime, json, os, sys
-image, digest, commit, ci_url, mig_ref, mig_digest = sys.argv[1:7]
+  PREV_JSON="$prev_json" MANIFEST_DIR="$MANIFEST_DIR" STATE_DIR="$STATE_DIR" python3 - "$image" "$digest" "$commit" "$ci_url" "$mig_ref" "$mig_digest" "$manifest_path" "$manifest_sha" > "$tmp" <<'PY'
+import datetime, hashlib, json, os, sys
+image, digest, commit, ci_url, mig_ref, mig_digest, manifest_path, manifest_sha = sys.argv[1:9]
 prev = json.loads(os.environ.get("PREV_JSON") or "{}")
 current_old = prev.get("current")
-state = {
-    "current": {
-        "image": image,
-        "digest": digest,
-        "commit": commit,
-        "ciRunUrl": ci_url,
-        "migrateImage": mig_ref,
-        "migrateDigest": mig_digest,
-        "deployedAt": datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
-    },
-    "previous": current_old if current_old else prev.get("previous"),
+current = {
+    "image": image,
+    "digest": digest,
+    "commit": commit,
+    "ciRunUrl": ci_url,
+    "migrateImage": mig_ref,
+    "migrateDigest": mig_digest,
+    "deployedAt": datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
 }
+if manifest_path:
+    current["manifestPath"] = os.path.abspath(manifest_path)
+    current["manifestSha256"] = manifest_sha
+
+previous = current_old if current_old else prev.get("previous")
+if isinstance(previous, dict) and previous and not previous.get("manifestPath"):
+    # 兼容本批次之前已有的上一版本：尝试从固定命名清单补齐审计链。
+    old_commit = str(previous.get("commit") or "")
+    candidates = []
+    if old_commit:
+        candidates.extend([
+            os.path.join(os.environ.get("MANIFEST_DIR", "state/manifests"), f"release-manifest-{old_commit}.json"),
+            os.path.join(os.environ.get("STATE_DIR", "state"), f"release-manifest-{old_commit}.json"),
+            f"release-manifest-{old_commit}.json",
+            f"release-manifest-{old_commit[:7]}.json",
+        ])
+    for candidate in candidates:
+        if os.path.isfile(candidate):
+            previous["manifestPath"] = os.path.abspath(candidate)
+            with open(candidate, "rb") as fh:
+                previous["manifestSha256"] = hashlib.sha256(fh.read()).hexdigest()
+            break
+
+state = {"current": current, "previous": previous}
 print(json.dumps(state, indent=2, ensure_ascii=False))
 PY
   mv "$tmp" "$RELEASE_FILE"

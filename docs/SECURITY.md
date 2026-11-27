@@ -3,6 +3,9 @@
 ## 已落地
 
 - 安全响应头：`X-Content-Type-Options`、`X-Frame-Options`、`Referrer-Policy`、`Permissions-Policy`、`Cross-Origin-Opener-Policy`。
+- CSP（P1-10～P1-12）：每个 HTML 请求生成 nonce，生产 `script-src 'self' 'nonce-…' 'strict-dynamic'`，不含 `unsafe-inline`/`unsafe-eval`；默认 enforce，可用 `CSP_MODE=report-only` 分阶段观察。`style-src` 因 React/Mermaid 内联样式保留 `unsafe-inline`，详见 `docs/p1-10-12/SECURITY-CSP.md`。
+- 认证（P1-04 起）：单管理员、scrypt 密码哈希、`__Host-` Secure/HttpOnly/SameSite Cookie、CSRF、同源校验、登录限流与锁定、会话撤销。
+- 后台写操作：文章/分类/标签/审计事务化；`audit_logs` 只追加；发布 slug 锁定；乐观锁防覆盖。
 - 关闭 `X-Powered-By`；`/api/*` 与所有动态页面 `Cache-Control: no-store`（`src/middleware.ts`），避免中间层缓存带登录态的页面。
 - 容器：非 root 用户运行、`no-new-privileges`、`pids_limit`、无 privileged、无 host 网络、不挂载宿主机敏感目录。
   - 例外说明：caddy 使用官方镜像（二进制带 file capability），在 `cap_drop: ALL` / `no-new-privileges` 下 execve 直接 EPERM，已改为 `cap_drop: ALL` + `cap_add: NET_BIND_SERVICE`，且只发布回环 8000（非特权端口）。
@@ -31,11 +34,13 @@
 - 口令传递：`db-bootstrap-roles.sh` 通过 600 临时 SQL + stdin 传入口令，不出现在进程参数、日志或 shell trace；部署演练要求状态文件 600。
 - `ubuntu` 用户暂时保留 docker 组权限（等价 root），本轮不做 rootless Docker 迁移。
 
-## 待办（后续阶段）
+## 第二阶段待办
 
-- 认证：Argon2id/bcrypt、服务端权限校验、HttpOnly+Secure+SameSite Cookie、CSRF、登录频率限制（P1-04，未开始）。
-- Markdown/Mermaid 不可信输入防护（XSS、危险链接）。
-- 旧站备份口令迁移到独立持久化环境；Cloudflare Tunnel Token 轮换。
+- 课程/测验权限模型、公众注册/评论/协作的滥用防护。
+- CSP 上报端点、`style-src` 去 `unsafe-inline`。
+- 附件/对象存储的病毒扫描、类型/大小限制与签名 URL。
+- 异地加密备份与外部告警的凭据、保留与轮换方案（先报告后开通）。
+- rootless Docker / 迁移账户生命周期与定期凭据轮换。
 
 ## 已知风险
 
