@@ -74,7 +74,8 @@ test("正确密码登录成功并渲染真实后台", async ({ page }) => {
   await expect(page).toHaveURL(/\/admin$/);
   await expect(page.getByRole("heading", { name: /你好/ })).toBeVisible();
   await expect(page.getByText("安全状态")).toBeVisible();
-  await expect(page.getByText("待开发").first()).toBeVisible();
+  await expect(page.getByText("全部文章").first()).toBeVisible();
+  await expect(page.getByRole("link", { name: /新建文章/ })).toBeVisible();
   const after = (await page.context().cookies()).find((c) => c.name === CSRF_COOKIE)?.value;
   expect(after).toBeTruthy();
   expect(after).not.toBe(before);
