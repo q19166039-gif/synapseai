@@ -1,3 +1,4 @@
+import { randomBytes } from "node:crypto";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { authCookieOptions, csrfCookieName, sessionCookieName } from "@/lib/auth-cookies";
 import { expectedOrigin } from "@/server/auth/csrf";
@@ -130,8 +131,8 @@ describe("限流与资源保护（A01/A02）", () => {
   });
 
   it("只信任带共享密钥的 Caddy 头；伪造 CF-Connecting-IP 无效", () => {
-    // 测试值运行时拼接，避免被 secret scanning 误判为真实凭据。
-    const proxySecret = ["secret", "0123456789abcdef"].join("-");
+    // 测试值运行时随机生成，避免被 secret scanning 误判为真实凭据。
+    const proxySecret = randomBytes(24).toString("hex");
     const env = {
       TRUST_PROXY_HEADERS: "1",
       SYNAPSE_PROXY_SECRET: proxySecret,
