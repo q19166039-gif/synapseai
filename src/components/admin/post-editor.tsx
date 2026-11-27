@@ -170,6 +170,8 @@ export function PostEditor({
   const [draftRestored, setDraftRestored] = useState(false);
   const [conflictDrafts, setConflictDrafts] = useState<DraftSnapshot[]>([]);
   const [conflictCopied, setConflictCopied] = useState<number | null>(null);
+  const [draftPersisted, setDraftPersisted] = useState(false);
+  const conflictProtectedRef = useRef(false);
 
   const markDirty = useCallback(() => {
     if (navigationLockedRef.current) return;
@@ -254,9 +256,10 @@ export function PostEditor({
           beginNavigation();
           router.replace(`/admin/posts/${result.id ?? postId}`);
         }
-        if (revisionRef.current === requestRevision) {
+        const wasNew = !postId;
+        if (revisionRef.current === requestRevision && !conflictProtectedRef.current) {
           removeDraft(`synapse-admin-draft:${result.id ?? postId ?? "new"}`);
-          removeDraft("synapse-admin-draft:new");
+          if (wasNew) removeDraft("synapse-admin-draft:new");
         }
         if (result.status) setStatus(result.status);
         if (result.updatedAt) {
@@ -349,7 +352,9 @@ export function PostEditor({
         const checkpoint = draftSignature(draft);
         const merged = existing.some((item) => draftSignature(item) === checkpoint) ? existing : [...existing, draft];
         if (!writeDraft(conflictKey, JSON.stringify(merged))) {
-          setError("无法持久化冲突草稿，已保留原草稿，请勿关闭页面并复制备份。");
+          conflictProtectedRef.current = true;
+          setConflictDrafts(merged);
+          setError("冲突草稿未能写入本地存储；已保留原草稿并在上方展示，请立即复制备份。");
           return;
         }
         removeDraft(draftKey);
@@ -385,9 +390,9 @@ export function PostEditor({
   }, [categoryId, conflictKey, content, draftKey, isPinned, markDirty, postId, selectedTagIds, slug, summary, title, updatedAt]);
 
   useEffect(() => {
-    if (!dirty || navigationLocked) return;
+    if (!dirty || navigationLocked || conflictProtectedRef.current) return;
     try {
-      writeDraft(
+      const persisted = writeDraft(
         draftKey,
         JSON.stringify({
           title,
@@ -400,15 +405,16 @@ export function PostEditor({
           baseUpdatedAt: updatedAt ?? null,
         }),
       );
+      setDraftPersisted(persisted);
     } catch {
-      // 存储配额或隐私模式失败时仍保持原有导航确认。
+      setDraftPersisted(false);
     }
   }, [categoryId, content, dirty, draftKey, isPinned, navigationLocked, selectedTagIds, slug, summary, title, updatedAt]);
 
   useEffect(() => {
-    setAdminLeaveGuard({ dirty, url: currentUrlRef.current });
+    setAdminLeaveGuard({ dirty, url: currentUrlRef.current, persisted: draftPersisted });
     return () => setAdminLeaveGuard(null);
-  }, [dirty]);
+  }, [dirty, draftPersisted]);
 
   useEffect(() => {
     if (!navigationLocked) return;
@@ -640,6 +646,7 @@ export function PostEditor({
   const discardConflictDrafts = () => {
     if (!window.confirm("确定丢弃全部冲突草稿？此操作不可恢复。")) return;
     removeDraft(conflictKey);
+    conflictProtectedRef.current = false;
     setConflictDrafts([]);
     setConflictCopied(null);
   };

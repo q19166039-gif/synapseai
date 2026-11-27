@@ -2,11 +2,12 @@
 
 import { useEffect } from "react";
 
-type LeaveGuard = { dirty: boolean; url: string };
+type LeaveGuard = { dirty: boolean; url: string; persisted: boolean };
 
 let activeGuard: LeaveGuard | null = null;
 let editorHistoryIndex: number | null = null;
 let restoring = false;
+let inPlaceRestore = false;
 
 export function setAdminLeaveGuard(guard: LeaveGuard | null): void {
   activeGuard = guard;
@@ -30,6 +31,11 @@ export function AdminNavigationGuard(): null {
     const handler = () => {
       const guard = activeGuard;
 
+      if (inPlaceRestore) {
+        inPlaceRestore = false;
+        return;
+      }
+
       // 恢复阶段：回到编辑器历史条目后 reload；恢复标志保留到新页面加载，
       // 让编辑器 beforeunload 在卸载阶段跳过重复确认。
       if (restoring) {
@@ -48,6 +54,13 @@ export function AdminNavigationGuard(): null {
       if (window.confirm("有未保存的更改，离开会丢失。确定离开？")) return;
 
       const target = currentHistoryIndex();
+      if (!guard.persisted && target !== null && editorHistoryIndex !== null && target !== editorHistoryIndex) {
+        // 双存储都不可用时不做会卸载页面的 reload，只回到原历史条目，
+        // 由浏览器保留当前文档的内存状态。
+        inPlaceRestore = true;
+        window.history.go(editorHistoryIndex - target);
+        return;
+      }
       if (target !== null && editorHistoryIndex !== null && target !== editorHistoryIndex) {
         restoring = true;
         window.history.go(editorHistoryIndex - target);
