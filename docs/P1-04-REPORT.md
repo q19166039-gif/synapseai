@@ -23,7 +23,7 @@
 | A04 | 旧密码并发登录不得在重置后建有效会话 | `createSessionIfPasswordCurrent` 在用户行锁内再次确认密码版本/状态后才插入会话；与 CLI reset、改密串行化 | 登录与重置并发测试：旧密码验证通过但重置完成后不生成会话 |
 | A05 | 评估 `N=32768,r=8,p=3`，DUMMY 同成本，严格参数/编码，更新文档和仪表盘 | `password.ts` 固定 p=3；只接受 `N/r/p=32768/8/3`、salt 22 字符、hash 43 字符规范 base64url；p=1、畸形/超长编码拒绝；DUMMY 同参数；后台展示 p=3 | 单元测试 p=3 往返、p=1 拒绝、畸形编码拒绝；本机 p=3 约 262–282 ms/次；ARM64 由 CI `arm64-runtime` 实测 |
 | A06 | 生产强制 Secure；测试隔离；`__Host-`、无 Domain、Path=/ | `auth-cookies.ts`：生产强制 Secure（`COOKIE_SECURE=0` 也不关闭），`__Host-synapseai_session` / `__Host-synapseai_csrf`，`Path=/`、HttpOnly、SameSite=lax；仅 `SYNAPSE_TEST_MODE=1 && COOKIE_SECURE=0` 使用 `synapseai_test_*` | 单测；生产构建实际响应头 `Set-Cookie: __Host-synapseai_csrf=...; Path=/; ...; Secure; HttpOnly; SameSite=lax` |
-| A09 | CSRF 格式、字节长度恒定比较、畸形 Unicode 拒绝、完整 Origin、转发头一致、缺失来源明确拒绝、登录后轮换 | `csrf.ts` 只接受 64 位小写 hex，`Buffer` 实际 32 字节 + `timingSafeEqual`；Origin 必须是完整协议+主机，生产必须显式 `APP_ORIGIN=https`；核对 `X-Forwarded-Host/Proto`；无 Origin 只接受 `Sec-Fetch-Site: same-origin/none`；登录/改密/撤销其他设备后轮换，退出清除 | 单测畸形 Unicode/大写/63 位；E2E CSRF 篡改、登录后轮换；Caddy 覆盖转发头并注入密钥 |
+| A09 | CSRF 格式、字节长度恒定比较、畸形 Unicode 拒绝、完整 Origin、转发头一致、缺失来源明确拒绝、登录后轮换 | `csrf.ts` 只接受 64 位小写 hex，`Buffer` 实际 32 字节 + `timingSafeEqual`；Origin 必须是完整协议+主机，生产必须显式 `APP_ORIGIN=https`；核对 `X-Forwarded-Host/Proto`；**缺少 Origin 一律 403，不依赖 Sec-Fetch-Site 放行**；登录/改密/撤销其他设备后轮换，退出清除 | 单测畸形 Unicode/大写/63 位、缺少 Origin、跨站/畸形 Origin；E2E CSRF 篡改、登录后轮换；Caddy 覆盖转发头并注入密钥 |
 | A10 | 跳转仅规范化 `/admin` 或子路径 | `safeAdminNext` 拒绝 `//`、反斜杠、`..`、`%2f/%5c/%2e/%00`、绝对 URL、fragment、控制字符；非法统一回 `/admin` | 单测 10 组；E2E 5 种恶意 `next` |
 | A07 | 合并/采样重复拒绝审计，随机邮箱不能无限写审计 | `audit-sampler.ts`：同 action+key 15 分钟只写一次；全进程认证失败类 25 条/分钟上限；只控制写入，不删审计 | 单测 25/26 条边界；同 key 去重 |
 | A08 | 限流/会话有界低频清理，不删有效会话和活跃锁定 | `maintenance.ts`：登录记录每 10 分钟、会话每 60 分钟；单批 200/500；只删已解除且窗口超 7 天的限流记录、撤销超 7 天/过期会话；活跃锁定和有效会话保留 | 集成测试验证活跃锁定/有效会话保留，过期/撤销清理 |
@@ -51,7 +51,7 @@
 
 - 生产 Cookie 名带 `__Host-` 前缀，无 Domain，固定 `Path=/`；生产强制 Secure。
 - CSRF 双提交 Cookie + 表单字段；Cookie 与字段都必须是 64 位小写 hex，按解码后的 32 字节比较，畸形输入正常返回 403，不产生未处理异常。
-- Origin 校验使用 `APP_ORIGIN` 的完整 origin；同时核对 Caddy 覆盖的 `X-Forwarded-Host/Proto`。无 Origin 时只接受明确的 `Sec-Fetch-Site: same-origin|none`。
+- Origin 校验使用 `APP_ORIGIN` 的完整 origin；同时核对 Caddy 覆盖的 `X-Forwarded-Host/Proto`。**缺少 Origin 一律拒绝；存在 Sec-Fetch-Site 且不是 same-origin/none 时拒绝**。
 - 登录成功、改密、退出其他设备后轮换 CSRF；退出同时清 session 与 csrf。
 - 登录跳转只允许规范化后的 `/admin` 或 `/admin/*`，其余回 `/admin`。
 

@@ -89,8 +89,10 @@ export async function assertSameOrigin(): Promise<void> {
   const site = h.get("sec-fetch-site");
 
   if (!origin) {
-    // 浏览器不一定为同源 GET 提供 Origin；但状态修改必须能从 Fetch Metadata 得到明确同源信号。
-    if (site === "same-origin" || site === "none") return;
+    // 状态修改一律要求完整 Origin；缺失时不依赖可伪造的 Fetch Metadata 放行。
+    throw new AuthError("BAD_ORIGIN", "请求来源无效", 403);
+  }
+  if (site && site !== "same-origin" && site !== "none") {
     throw new AuthError("BAD_ORIGIN", "请求来源无效", 403);
   }
 
