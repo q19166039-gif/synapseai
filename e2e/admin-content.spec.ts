@@ -368,6 +368,53 @@ test("sessionStorage 不可用时取消后退仍保留草稿", async ({ page }) 
 });
 
 
+
+test("双存储失败时取消后退保留内存正文并提示复制", async ({ page }) => {
+  await page.addInitScript(() => {
+    Object.defineProperty(Storage.prototype, "setItem", {
+      configurable: true,
+      value() {
+        throw new DOMException("QuotaExceededError", "QuotaExceededError");
+      },
+    });
+    try {
+      Object.defineProperty(window, "name", {
+        configurable: true,
+        get() {
+          return "";
+        },
+        set() {
+          throw new DOMException("SecurityError", "SecurityError");
+        },
+      });
+    } catch {
+      // ignore
+    }
+  });
+  await login(page);
+  await page.goto("/admin/posts");
+  const firstLink = page.locator('table tbody tr a[href^="/admin/posts/"]').first();
+  await expect(firstLink).toBeVisible();
+  await firstLink.click();
+  await expect(page).toHaveURL(/\/admin\/posts\/[0-9a-f-]{36}$/);
+  const postId = page.url().split("/").pop() ?? "";
+  const textarea = page.locator('textarea[aria-label="Markdown 源码"]');
+  const unique = "双存储失败草稿：取消后退必须保留在内存。";
+  await textarea.fill(unique);
+  await page.evaluate(() => {
+    (window as unknown as { __editorMarker?: number }).__editorMarker = Math.random();
+  });
+  await expect(page.getByText(/本地草稿无法写入/)).toBeVisible();
+  await expect(page.getByRole("button", { name: "复制正文" })).toBeVisible();
+
+  page.once("dialog", (dialog) => dialog.dismiss());
+  await page.evaluate(() => window.history.back());
+  await expect(page).toHaveURL(new RegExp(`/admin/posts/${postId}$`), { timeout: 10_000 });
+  await expect(textarea).toHaveValue(unique);
+  const marker = await page.evaluate(() => (window as unknown as { __editorMarker?: number }).__editorMarker);
+  expect(marker).toBeGreaterThan(0);
+});
+
 test("取消前进也会回到编辑器并保留正文", async ({ page }) => {
   await login(page);
   await page.goto("/admin/posts");

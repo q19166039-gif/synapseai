@@ -7,7 +7,6 @@ type LeaveGuard = { dirty: boolean; url: string; persisted: boolean };
 let activeGuard: LeaveGuard | null = null;
 let editorHistoryIndex: number | null = null;
 let restoring = false;
-let inPlaceRestore = false;
 
 export function setAdminLeaveGuard(guard: LeaveGuard | null): void {
   activeGuard = guard;
@@ -28,17 +27,12 @@ export function setAdminEditorHistoryIndex(): void {
 
 export function AdminNavigationGuard(): null {
   useEffect(() => {
-    const handler = () => {
+    const handler = (event: PopStateEvent) => {
       const guard = activeGuard;
 
-      if (inPlaceRestore) {
-        inPlaceRestore = false;
-        return;
-      }
-
-      // 恢复阶段：回到编辑器历史条目后 reload；恢复标志保留到新页面加载，
-      // 让编辑器 beforeunload 在卸载阶段跳过重复确认。
       if (restoring) {
+        // 捕获阶段拦下 Next 的路由处理，回到编辑器后再完整刷新。
+        event.stopImmediatePropagation();
         const target = currentHistoryIndex();
         if (target !== null && editorHistoryIndex !== null && target !== editorHistoryIndex) {
           window.history.go(editorHistoryIndex - target);
@@ -51,34 +45,31 @@ export function AdminNavigationGuard(): null {
       }
 
       if (!guard?.dirty) return;
-      if (window.confirm("有未保存的更改，离开会丢失。确定离开？")) return;
 
-      const target = currentHistoryIndex();
-      if (!guard.persisted && target !== null && editorHistoryIndex !== null && target !== editorHistoryIndex) {
-        // 双存储都不可用时不做会卸载页面的 reload，只回到原历史条目，
-        // 由浏览器保留当前文档的内存状态。
-        inPlaceRestore = true;
-        window.history.go(editorHistoryIndex - target);
+      // 先确认；用户选择离开才放行给 Next 路由。取消时在捕获阶段
+      // 立即阻断 Next 的 popstate 处理，避免编辑器在恢复前被卸载。
+      if (window.confirm("有未保存的更改，离开会丢失。确定离开？")) return;
+      event.stopImmediatePropagation();
+
+      if (!guard.persisted) {
+        // 双存储都失败时不做任何 reload/assign，仅把 URL 写回编辑器，
+        // 当前 React 文档和内存中的编辑状态保持不变。
+        window.history.replaceState(window.history.state, "", guard.url);
         return;
       }
+
+      const target = currentHistoryIndex();
       if (target !== null && editorHistoryIndex !== null && target !== editorHistoryIndex) {
         restoring = true;
         window.history.go(editorHistoryIndex - target);
-        const editorPath = new URL(guard.url, window.location.origin).pathname;
-        window.setTimeout(() => {
-          // go 回到编辑器但未触发 popstate 时，补一次完整刷新；绝不导航到别的页面。
-          if (restoring && window.location.pathname === editorPath) window.location.reload();
-        }, 250);
         return;
       }
 
-      // 无法读取 Navigation API 或历史索引已回到编辑器时，直接重开编辑器。
-      // 用户已经确认“取消离开”，恢复期跳过 beforeunload 的二次确认。
       restoring = true;
-      window.location.assign(guard.url);
+      window.location.reload();
     };
-    window.addEventListener("popstate", handler);
-    return () => window.removeEventListener("popstate", handler);
+    window.addEventListener("popstate", handler, true);
+    return () => window.removeEventListener("popstate", handler, true);
   }, []);
   return null;
 }

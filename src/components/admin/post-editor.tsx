@@ -170,8 +170,11 @@ export function PostEditor({
   const [draftRestored, setDraftRestored] = useState(false);
   const [conflictDrafts, setConflictDrafts] = useState<DraftSnapshot[]>([]);
   const [conflictCopied, setConflictCopied] = useState<number | null>(null);
+  const [unsavedCopied, setUnsavedCopied] = useState(false);
   const [draftPersisted, setDraftPersisted] = useState(false);
   const conflictProtectedRef = useRef(false);
+  const conflictSourceKeyRef = useRef<string | null>(null);
+  const pendingNewCleanupRef = useRef(false);
 
   const markDirty = useCallback(() => {
     if (navigationLockedRef.current) return;
@@ -257,9 +260,13 @@ export function PostEditor({
           router.replace(`/admin/posts/${result.id ?? postId}`);
         }
         const wasNew = !postId;
+        if (result.id && !postId && revisionRef.current !== requestRevision) pendingNewCleanupRef.current = true;
         if (revisionRef.current === requestRevision && !conflictProtectedRef.current) {
           removeDraft(`synapse-admin-draft:${result.id ?? postId ?? "new"}`);
-          if (wasNew) removeDraft("synapse-admin-draft:new");
+          if (wasNew || pendingNewCleanupRef.current) {
+            removeDraft("synapse-admin-draft:new");
+            pendingNewCleanupRef.current = false;
+          }
         }
         if (result.status) setStatus(result.status);
         if (result.updatedAt) {
@@ -353,6 +360,7 @@ export function PostEditor({
         const merged = existing.some((item) => draftSignature(item) === checkpoint) ? existing : [...existing, draft];
         if (!writeDraft(conflictKey, JSON.stringify(merged))) {
           conflictProtectedRef.current = true;
+          conflictSourceKeyRef.current = draftKey;
           setConflictDrafts(merged);
           setError("冲突草稿未能写入本地存储；已保留原草稿并在上方展示，请立即复制备份。");
           return;
@@ -643,9 +651,20 @@ export function PostEditor({
     }
   };
 
+  const copyUnsavedContent = async () => {
+    try {
+      await navigator.clipboard.writeText(content);
+      setUnsavedCopied(true);
+    } catch {
+      setError("复制失败，请手动选中正文复制。");
+    }
+  };
+
   const discardConflictDrafts = () => {
     if (!window.confirm("确定丢弃全部冲突草稿？此操作不可恢复。")) return;
     removeDraft(conflictKey);
+    if (conflictSourceKeyRef.current) removeDraft(conflictSourceKeyRef.current);
+    conflictSourceKeyRef.current = null;
     conflictProtectedRef.current = false;
     setConflictDrafts([]);
     setConflictCopied(null);
@@ -800,6 +819,18 @@ export function PostEditor({
           已恢复上次未保存的草稿；确认后请保存。
         </div>
       ) : null}
+      {draftPersisted === false && dirty && !navigationLocked ? (
+        <div role="alert" className="flex flex-wrap items-center gap-2 rounded-lg border border-red-300/80 bg-red-50 px-3 py-2 text-xs text-red-800 dark:border-red-800/60 dark:bg-red-950/30 dark:text-red-200">
+          <TriangleAlert className="h-4 w-4 shrink-0" aria-hidden />
+          <span className="min-w-0 flex-1">
+            本地草稿无法写入（存储不可用），离开或刷新可能丢失当前正文。请立即复制正文或重试保存。
+          </span>
+          <Button type="button" size="sm" variant="outline" className="h-8 text-[11px]" onClick={() => void copyUnsavedContent()}>
+            {unsavedCopied ? "已复制" : "复制正文"}
+          </Button>
+        </div>
+      ) : null}
+
 
       {error ? (
         <div role="alert" className="flex flex-wrap items-center gap-2 rounded-lg border border-red-300/70 bg-red-50 px-3 py-2 text-xs text-red-700 dark:border-red-800/60 dark:bg-red-950/30 dark:text-red-300">
