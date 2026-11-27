@@ -18,8 +18,11 @@
 		health_uri /api/healthz
 		health_interval 10s
 		health_timeout 3s
-		# 保留上游带来的 X-Forwarded-For / X-Forwarded-Proto，供后续认证判断安全来源
+		# P1-04R A02/A06：Caddy 覆盖公网协议/主机，并注入共享密钥。
+		# 应用只在该密钥匹配时才信任 CF-Connecting-IP 做来源限流。
+		header_up X-Forwarded-Proto https
 		header_up X-Forwarded-Host {host}
+		header_up X-SynapseAI-Proxy-Secret {$SYNAPSE_PROXY_SECRET}
 	}
 
 	header {

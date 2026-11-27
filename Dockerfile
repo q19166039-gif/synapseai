@@ -44,6 +44,14 @@ COPY src ./src
 COPY scripts/build-arm64-check.mjs ./scripts/
 RUN pnpm arm64:check:build
 
+# 构建期打包管理员 CLI（P1-04C）：纯 JS + external pg，供迁移镜像执行
+FROM base AS admin-bundler
+COPY --from=deps /app/node_modules ./node_modules
+COPY package.json ./
+COPY scripts ./scripts
+COPY src ./src
+RUN node scripts/build-admin-cli.mjs
+
 FROM base AS builder
 COPY --from=deps /app/node_modules ./node_modules
 COPY --from=prisma-client /app/src/generated ./src/generated
@@ -95,6 +103,7 @@ COPY --from=deps /app/node_modules ./node_modules
 COPY package.json pnpm-lock.yaml prisma.config.ts tsconfig.json ./
 COPY prisma ./prisma
 COPY --from=prisma-client /app/src/generated ./src/generated
+COPY --from=admin-bundler /app/dist-admin ./dist-admin
 RUN chown -R 1001:1001 /app
 USER 1001:1001
 # 直接调用 Prisma CLI 入口，不依赖运行时再经 corepack 下载 pnpm

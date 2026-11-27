@@ -20,3 +20,4 @@ state/
 backups/
 audit-reports/
 dist-arm64/
+dist-admin/
