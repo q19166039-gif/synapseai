@@ -117,6 +117,10 @@ test("登录失败 5 次后限流", async ({ page }) => {
 });
 
 test("恶意 next 参数不会跳出站外，且只允许规范化 /admin 子路径", async ({ page }) => {
+  // 应用有 40 次/分钟的进程内全局登录预算。本文件与前序后台用例在 CI 60 秒内
+  // 会累计到上限，并因串行重试放大；等待一个窗口后从干净预算开始。
+  test.setTimeout(120_000);
+  await page.waitForTimeout(61_000);
   const cases = [
     "https://evil.example/steal",
     "/admin/../login",
@@ -131,7 +135,7 @@ test("恶意 next 参数不会跳出站外，且只允许规范化 /admin 子路
     await page.getByLabel("邮箱").fill(ADMIN_EMAIL);
     await page.getByLabel("密码").fill(ADMIN_PASSWORD);
     await page.getByRole("button", { name: "登录", exact: true }).click();
-    await expect(page).toHaveURL(/\/admin$/);
+    await expect(page).toHaveURL(/\/admin$/, { timeout: 15_000 });
   }
 });
 
