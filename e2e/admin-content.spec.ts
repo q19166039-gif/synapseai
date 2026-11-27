@@ -162,6 +162,159 @@ test("文章管理、Markdown 编辑、自动保存、发布、归档与恢复",
   await page.screenshot({ path: `${SHOT_DIR}/audit-desktop.png`, fullPage: true });
 });
 
+test("已发布文章修改不会自动写入公开内容，手动更新才发布", async ({ page }) => {
+  test.setTimeout(150_000);
+  await login(page);
+  const stamp = Date.now().toString();
+  const slug = `published-autosave-${stamp}`;
+  const publicFirst = `公开正文第一版 ${stamp}`;
+  const draftMarker = `草稿自动保存标记 ${stamp}`;
+  const leaked = `不应自动公开的修改 ${stamp}`;
+  const updatedTitle = `已发布修改标题 ${stamp}`;
+
+  await page.goto("/admin/posts/new");
+  await page.fill("#post-title", `已发布自动保存保护 ${stamp}`);
+  await page.fill("#post-slug", slug);
+  await page.fill('textarea[aria-label="Markdown 源码"]', publicFirst);
+  await page.getByRole("button", { name: "保存草稿" }).first().click();
+  await expect(page).toHaveURL(/\/admin\/posts\/[0-9a-f-]{36}$/, { timeout: 30_000 });
+  const editorUrl = page.url();
+  const postId = editorUrl.split("/").pop()!;
+
+  const dbUrl = process.env.DATABASE_URL;
+  if (!dbUrl) throw new Error("E2E 需要 DATABASE_URL");
+  const db = new Client({ connectionString: dbUrl });
+  await db.connect();
+  try {
+    // 先取得真实 autosave Server Action 的 action id 与请求体，供后面直接重放。
+    const automaticRequest = page.waitForRequest(
+      (request) => request.method() === "POST" && Boolean(request.headers()["next-action"]),
+      { timeout: 30_000 },
+    );
+    await page.fill('textarea[aria-label="Markdown 源码"]', `${publicFirst}\n\n${draftMarker}`);
+    const captured = await automaticRequest;
+    const actionId = captured.headers()["next-action"];
+    const capturedPayload = JSON.parse(captured.postData() || "[]")[0] as Record<string, unknown>;
+    if (!actionId || !capturedPayload) throw new Error("未能捕获 autosave Server Action");
+
+    let draftSaved = false;
+    for (let attempt = 0; attempt < 20; attempt += 1) {
+      const result = await db.query<{ content: string }>("select content from posts where id=$1", [postId]);
+      if (result.rows[0]?.content.includes(draftMarker)) {
+        draftSaved = true;
+        break;
+      }
+      await page.waitForTimeout(250);
+    }
+    expect(draftSaved, "草稿自动保存应正常写入数据库").toBe(true);
+
+    await page.getByRole("button", { name: "发布文章" }).first().click();
+    await expect(page.getByText("已发布", { exact: true }).first()).toBeVisible({ timeout: 30_000 });
+    await expect(page.getByTestId("published-autosave-notice")).toContainText("不会自动保存");
+    await expect(page.getByRole("button", { name: "保存更改" })).toHaveCount(0);
+
+    const before = await db.query<{ title: string; content: string; status: string; updatedAt: Date }>(
+      'select title, content, status, updated_at as "updatedAt" from posts where id=$1',
+      [postId],
+    );
+    expect(before.rows[0]?.status).toBe("PUBLISHED");
+    const originalContent = before.rows[0]!.content;
+    const originalTitle = before.rows[0]!.title;
+    const publicBefore = await page.request.get(`/posts/${slug}`);
+    expect(publicBefore.status()).toBe(200);
+    expect(await publicBefore.text()).toContain(publicFirst);
+
+    await page.fill("#post-title", updatedTitle);
+    await page.fill('textarea[aria-label="Markdown 源码"]', leaked);
+    await expect(page.getByText("有未保存更改")).toBeVisible();
+    await page.waitForTimeout(2_600); // 超过 1600ms 自动保存周期
+
+    const afterWait = await db.query<{ title: string; content: string; updatedAt: Date }>(
+      'select title, content, updated_at as "updatedAt" from posts where id=$1',
+      [postId],
+    );
+    expect(afterWait.rows[0]?.content).toBe(originalContent);
+    expect(afterWait.rows[0]?.title).toBe(originalTitle);
+    expect(afterWait.rows[0]?.updatedAt.getTime()).toBe(before.rows[0]!.updatedAt.getTime());
+    const publicUnchanged = await page.request.get(`/posts/${slug}`);
+    expect(publicUnchanged.status()).toBe(200);
+    expect(await publicUnchanged.text()).not.toContain(leaked);
+
+    // 离开保护：取消后留在编辑器，确认后进入列表；重新打开应恢复本地草稿。
+    const cancelDialog = page.waitForEvent("dialog");
+    await page.evaluate(() => window.history.back());
+    const leaveDialog = await cancelDialog;
+    await leaveDialog.dismiss();
+    await expect(page).toHaveURL(editorUrl);
+    await expect(page.locator('textarea[aria-label="Markdown 源码"]')).toHaveValue(leaked);
+
+    // 已发布文章仍受离开保护；确认离开后重新进入应恢复本地草稿。
+    const acceptDialog = page.waitForEvent("dialog");
+    const navigateToList = page.goto("/admin/posts");
+    await (await acceptDialog).accept();
+    await navigateToList;
+    await expect(page).toHaveURL(/\/admin\/posts$/, { timeout: 30_000 });
+    await page.locator(`a[href="/admin/posts/${postId}"]`).first().click();
+    await expect(page).toHaveURL(editorUrl);
+    await expect(page.getByText(/已恢复上次未保存的草稿/)).toBeVisible();
+    await expect(page.locator('textarea[aria-label="Markdown 源码"]')).toHaveValue(leaked);
+    await expect(page.getByTestId("published-autosave-notice")).toBeVisible();
+
+    // 直接重放 autosave Server Action，服务端必须独立拒绝，不依赖前端禁用。
+    const fresh = await db.query<{ title: string; content: string; updatedAt: Date }>(
+      'select title, content, updated_at as "updatedAt" from posts where id=$1',
+      [postId],
+    );
+    const response = await page.request.post(editorUrl, {
+      headers: {
+        "next-action": actionId,
+        "content-type": "text/plain;charset=UTF-8",
+        accept: "text/x-component",
+        origin: new URL(editorUrl).origin,
+        "sec-fetch-site": "same-origin",
+        referer: editorUrl,
+      },
+      data: JSON.stringify([
+        {
+          ...capturedPayload,
+          id: postId,
+          title: "越权自动保存标题",
+          slug,
+          content: "越权自动保存正文，不得写入公开记录",
+          operation: "autosave",
+          expectedUpdatedAt: fresh.rows[0]!.updatedAt.toISOString(),
+        },
+      ]),
+    });
+    expect(response.status()).toBe(200);
+    expect(await response.text()).toContain("已发布文章不支持自动保存");
+    const afterAction = await db.query<{ title: string; content: string; updatedAt: Date }>(
+      'select title, content, updated_at as "updatedAt" from posts where id=$1',
+      [postId],
+    );
+    expect(afterAction.rows[0]?.content).toBe(originalContent);
+    expect(afterAction.rows[0]?.title).toBe(originalTitle);
+    expect(afterAction.rows[0]?.updatedAt.getTime()).toBe(fresh.rows[0]!.updatedAt.getTime());
+    const publicAfterAction = await page.request.get(`/posts/${slug}`);
+    expect(await publicAfterAction.text()).not.toContain("越权自动保存正文");
+
+    // 只有明确“更新发布”才更新公开内容。
+    await page.getByRole("button", { name: "更新发布" }).first().click();
+    await expect(page.getByText(/已保存 \d{2}:\d{2}/)).toBeVisible({ timeout: 30_000 });
+    const published = await db.query<{ title: string; content: string }>(
+      "select title, content from posts where id=$1",
+      [postId],
+    );
+    expect(published.rows[0]?.content).toBe(leaked);
+    expect(published.rows[0]?.title).toBe(updatedTitle);
+    await expect
+      .poll(async () => (await page.request.get(`/posts/${slug}`)).text(), { timeout: 30_000 })
+      .toContain(leaked);
+  } finally {
+    await db.end().catch(() => {});
+  }
+});
+
 test("首次保存期间的新输入不会因跳转丢失", async ({ page }) => {
   await login(page);
   await page.goto("/admin/posts/new");

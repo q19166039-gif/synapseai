@@ -219,6 +219,16 @@ export async function savePostAction(input: PostSaveInput): Promise<PostActionRe
       if (current.status !== PostStatus.DRAFT && data.slug !== current.slug) {
         throw new ContentActionError("VALIDATION", "文章发布后 slug 不可修改", "slug");
       }
+      if (data.operation === "autosave" && current.status !== PostStatus.DRAFT) {
+        throw new ContentActionError(
+          "VALIDATION",
+          "已发布文章不支持自动保存，请使用“更新发布”",
+          "operation",
+        );
+      }
+      if (data.operation === "publish" && current.status === PostStatus.ARCHIVED) {
+        throw new ContentActionError("VALIDATION", "已归档文章请先恢复发布", "operation");
+      }
 
       let nextStatus = current.status;
       let nextPublishedAt = current.publishedAt;

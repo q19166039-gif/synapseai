@@ -300,13 +300,14 @@ export function PostEditor({
   );
 
   useEffect(() => {
-    if (!postId || !dirty || savingRef.current || conflictRef.current) return;
+    // 只有草稿可以自动写服务器；已发布/归档内容必须由用户明确点击更新。
+    if (status !== "DRAFT" || !postId || !dirty || savingRef.current || conflictRef.current) return;
     if (saveState === "saving" || saveState === "error" || saveState === "conflict") return;
     const timer = window.setTimeout(() => {
       if (dirtyRef.current && !conflictRef.current) void persist("autosave");
     }, 1600);
     return () => window.clearTimeout(timer);
-  }, [postId, dirty, saveState, persist]);
+  }, [status, postId, dirty, saveState, persist]);
 
   useEffect(() => {
     const handler = (event: BeforeUnloadEvent) => {
@@ -748,10 +749,12 @@ export function PostEditor({
             {saveLabel}
           </span>
           <div className="hidden items-center gap-2 md:flex">
-            <Button type="button" variant="outline" size="sm" onClick={() => void persist("save")} disabled={isBusy} className="h-8 text-xs">
-              <Save className="h-3.5 w-3.5" aria-hidden />
-              {isBusy && busyAction === "save" ? "保存中…" : isPublished || isArchived ? "保存更改" : "保存草稿"}
-            </Button>
+            {!isPublished ? (
+              <Button type="button" variant="outline" size="sm" onClick={() => void persist("save")} disabled={isBusy} className="h-8 text-xs">
+                <Save className="h-3.5 w-3.5" aria-hidden />
+                {isBusy && busyAction === "save" ? "保存中…" : isArchived ? "保存更改" : "保存草稿"}
+              </Button>
+            ) : null}
             {isPublished ? (
               <Button type="button" variant="outline" size="sm" onClick={handleArchive} disabled={isBusy} className="h-8 text-xs text-[color:var(--danger)]">
                 <ArchiveRestore className="h-3.5 w-3.5" aria-hidden />
@@ -802,6 +805,16 @@ export function PostEditor({
           </div>
         ) : null}
       </header>
+
+      {isPublished ? (
+        <div
+          role="note"
+          data-testid="published-autosave-notice"
+          className="rounded-lg border border-sky-300/80 bg-sky-50 px-3 py-2.5 text-xs leading-5 text-sky-900 dark:border-sky-800/60 dark:bg-sky-950/30 dark:text-sky-100"
+        >
+          已发布文章<strong className="font-semibold">不会自动保存</strong>。修改只保留在本地草稿；点击“更新发布”（或按 Ctrl/⌘ + S）后，公开页面会立即更新。
+        </div>
+      ) : null}
 
       {conflictDrafts.length > 0 ? (
         <div role="alert" className="rounded-lg border border-amber-300/80 bg-amber-50 px-3 py-3 text-xs text-amber-900 dark:border-amber-800/60 dark:bg-amber-950/30 dark:text-amber-100">
@@ -930,10 +943,12 @@ export function PostEditor({
 
       <div className={cn("sticky bottom-0 z-30 -mx-1 border-t border-[color:var(--border)] bg-[color:var(--background)]/95 px-2 py-2 backdrop-blur md:hidden", fullscreen && "fixed inset-x-0 bottom-0 mx-0")}>
         <div className="flex items-center gap-2">
-          <Button type="button" variant="outline" size="sm" onClick={() => void persist("save")} disabled={isBusy} className="h-10 flex-1 text-xs">
-            <Save className="h-3.5 w-3.5" aria-hidden />
-            {isBusy && busyAction === "save" ? "保存中…" : isPublished || isArchived ? "保存更改" : "保存草稿"}
-          </Button>
+          {!isPublished ? (
+            <Button type="button" variant="outline" size="sm" onClick={() => void persist("save")} disabled={isBusy} className="h-10 flex-1 text-xs">
+              <Save className="h-3.5 w-3.5" aria-hidden />
+              {isBusy && busyAction === "save" ? "保存中…" : isArchived ? "保存更改" : "保存草稿"}
+            </Button>
+          ) : null}
           {isPublished ? (
             <Button type="button" variant="outline" size="sm" onClick={handleArchive} disabled={isBusy} className="h-10 text-xs text-[color:var(--danger)]">
               归档
@@ -950,8 +965,8 @@ export function PostEditor({
       </div>
 
       <p className="hidden text-[10px] leading-5 text-[color:var(--muted)] md:block">
-        快捷键：{`Ctrl/⌘ + S`} 保存，{`Ctrl/⌘ + Enter`} 发布；全屏时按 {`Esc`} 退出。
-        {status === "PUBLISHED" ? " 已发布文章的 slug 已锁定。" : ""}
+        快捷键：{`Ctrl/⌘ + S`} {isPublished ? "更新发布" : "保存"}，{`Ctrl/⌘ + Enter`} 发布；全屏时按 {`Esc`} 退出。
+        {isPublished ? " 已发布文章的 slug 已锁定，自动保存已关闭。" : ""}
       </p>
       </fieldset>
     </div>
