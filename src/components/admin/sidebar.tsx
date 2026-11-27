@@ -102,7 +102,7 @@ function AccountBlock({
         </Link>
         <form action={logoutAction}>
           <input type="hidden" name="csrfToken" value={csrfToken} />
-          <Button type="submit" variant="ghost" size="sm" className="h-7 px-2 text-[11px] text-[color:var(--muted)]">
+          <Button type="submit" variant="ghost" size="sm" aria-label="退出登录" className="h-7 px-2 text-[11px] text-[color:var(--muted)]">
             退出
           </Button>
         </form>
