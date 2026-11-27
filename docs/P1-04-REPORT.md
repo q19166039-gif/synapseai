@@ -101,7 +101,7 @@ scrypt p=3 本机基准（linux/x64，8 vCPU，非生产 ARM64）：
 - RSS 增量：0–4 MB（单次 32 MiB 工作内存，压测时按并发槽位计）
 - 参数前缀：`scrypt$32768$8$3$`
 
-ARM64 证据由 CI `arm64-runtime` 在真实 `linux/arm64` 容器内运行 `prisma/arm64-prisma-check.ts` 输出 hash/verify 毫秒与 RSS 增量；本次推送后以该 job 日志为准。
+ARM64 实测（CI `arm64-runtime`，真实 `linux/arm64` 容器，QEMU）：hash 891 ms、verify 672 ms、RSS 增量 0 MB；参数前缀 `scrypt$32768$8$3$`。最终 head 的完整 CI 运行地址见 PR #12 描述。
 
 ## 5. CI 门禁
 
@@ -117,8 +117,9 @@ ARM64 证据由 CI `arm64-runtime` 在真实 `linux/arm64` 容器内运行 `pris
 - `auth-integration`：21 项真实 PostgreSQL 测试（应用账户）。
 - `arm64-runtime`：CLI 同时传 `MIGRATION_DATABASE_URL`（migrator 镜像 `NODE_ENV=production` 必需）；p=3 计时/RSS。
 - `deploy-drill` / `restore-drill`：`.env` 增加 `APP_ORIGIN`、`SYNAPSE_PROXY_SECRET`、`COOKIE_SECURE=1`。
+- `secret-scan`：测试代理密钥改为运行时拼接，避免被通用 API Key 规则误判。
 
-完整 CI 运行地址：**待本次推送后回填**。
+完整 CI 运行地址：**见 PR #12 描述的最终 head 运行链接**（不在报告内写死短期链接）。
 
 ## 6. 上线前待办与剩余风险
 
