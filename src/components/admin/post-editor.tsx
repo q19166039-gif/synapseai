@@ -5,32 +5,21 @@ import { useRouter } from "next/navigation";
 import {
   ArchiveRestore,
   ArrowLeft,
-  Bold,
   CheckCircle2,
-  Code2,
-  Columns2,
   Eye,
-  Heading1,
-  Heading2,
-  Italic,
-  List,
   LoaderCircle,
   Maximize2,
   Minimize2,
-  Pin,
   Save,
-  Sigma,
-  Table2,
-  Tags,
   TriangleAlert,
-  Workflow,
 } from "lucide-react";
-import { useCallback, useEffect, useRef, useState, type CSSProperties, type KeyboardEvent as ReactKeyboardEvent, type ReactNode } from "react";
+import { useCallback, useEffect, useRef, useState, type KeyboardEvent as ReactKeyboardEvent } from "react";
 import type { PostStatus } from "@/generated/prisma/enums";
 import { formatAdminTime } from "@/lib/admin-format";
 import { cn } from "@/lib/utils";
-import { MarkdownPreview } from "@/components/admin/markdown-preview";
 import { PostStatusBadge } from "@/components/admin/content-ui";
+import { PostMetadataFields } from "@/components/admin/post-editor-fields";
+import { MarkdownEditorWorkspace } from "@/components/admin/post-editor-workspace";
 import { Button } from "@/components/ui/button";
 import { savePostAction, type PostActionResult } from "@/server/content/admin-actions";
 
@@ -145,6 +134,7 @@ export function PostEditor({
   const conflictRef = useRef(false);
   const previewSeqRef = useRef(0);
   const previewAbortRef = useRef<AbortController | null>(null);
+  const pendingNavigateRef = useRef(false);
 
   const markDirty = useCallback(() => {
     revisionRef.current += 1;
@@ -209,7 +199,17 @@ export function PostEditor({
         conflictRef.current = false;
         if (result.id && !postId) {
           setPostId(result.id);
-          router.replace(`/admin/posts/${result.id}`);
+          if (revisionRef.current === requestRevision) {
+            router.replace(`/admin/posts/${result.id}`);
+          } else {
+            // A newer edit arrived while the create request was in flight. Keep the
+            // editor mounted until that edit has been persisted, otherwise the
+            // route replacement would remount the editor with stale server data.
+            pendingNavigateRef.current = true;
+          }
+        } else if (pendingNavigateRef.current && revisionRef.current === requestRevision) {
+          pendingNavigateRef.current = false;
+          router.replace(`/admin/posts/${result.id ?? postId}`);
         }
         if (result.status) setStatus(result.status);
         if (result.updatedAt) {
@@ -255,6 +255,46 @@ export function PostEditor({
     window.addEventListener("beforeunload", handler);
     return () => window.removeEventListener("beforeunload", handler);
   }, []);
+
+  useEffect(() => {
+    if (!dirty) return;
+
+    const confirmLeave = () =>
+      window.confirm("有未保存的更改，离开会丢失。确定离开？");
+
+    const handleLinkClick = (event: MouseEvent) => {
+      if (event.defaultPrevented || event.button !== 0) return;
+      if (event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) return;
+      const target = event.target;
+      if (!(target instanceof Element)) return;
+      const anchor = target.closest("a");
+      if (!anchor) return;
+      if (anchor.target && anchor.target !== "_self") return;
+      if (anchor.hasAttribute("download")) return;
+      const href = anchor.getAttribute("href");
+      if (!href || href.startsWith("#")) return;
+      const url = new URL(anchor.href, window.location.href);
+      if (url.origin !== window.location.origin) return;
+      if (url.pathname === window.location.pathname && url.search === window.location.search) return;
+      if (confirmLeave()) return;
+      event.preventDefault();
+      event.stopPropagation();
+    };
+
+    const handleFormSubmit = (event: SubmitEvent) => {
+      if (event.defaultPrevented) return;
+      if (confirmLeave()) return;
+      event.preventDefault();
+      event.stopPropagation();
+    };
+
+    document.addEventListener("click", handleLinkClick, true);
+    document.addEventListener("submit", handleFormSubmit, true);
+    return () => {
+      document.removeEventListener("click", handleLinkClick, true);
+      document.removeEventListener("submit", handleFormSubmit, true);
+    };
+  }, [dirty]);
 
   useEffect(() => {
     if (!fullscreen) return;
@@ -534,250 +574,62 @@ export function PostEditor({
       ) : null}
 
       {!fullscreen ? (
-        <section className="admin-card space-y-4 p-4">
-          <div>
-            <label htmlFor="post-title" className="admin-label">标题</label>
-            <input
-              id="post-title"
-              value={title}
-              onChange={(event) => changeTitle(event.target.value)}
-              maxLength={200}
-              placeholder="例如：第七课：API 与网络通信"
-              className="admin-input text-lg font-semibold"
-              autoComplete="off"
-            />
-          </div>
-
-          <div>
-            <label htmlFor="post-slug" className="admin-label">Slug</label>
-            <div className="flex items-center rounded-lg border border-[color:var(--border)] bg-[color:var(--card)] focus-within:border-[color:var(--accent)] focus-within:ring-2 focus-within:ring-sky-500/15">
-              <span className="pl-3 font-mono text-xs text-[color:var(--muted)]">/posts/</span>
-              <input
-                id="post-slug"
-                value={slug}
-                onChange={(event) => {
-                  setSlug(event.target.value);
-                  setSlugTouched(true);
-                  markDirty();
-                }}
-                maxLength={160}
-                disabled={!canEditSlug}
-                className="h-10 min-w-0 flex-1 border-0 bg-transparent px-1 font-mono text-xs outline-none disabled:opacity-60"
-                autoComplete="off"
-              />
-              {!canEditSlug ? <span className="pr-3 text-[10px] text-[color:var(--muted)]">发布后锁定</span> : null}
-            </div>
-            <p className="admin-hint">只允许小写字母、数字和单个连字符。发布后不可修改，避免公开链接失效。</p>
-          </div>
-
-          <div>
-            <label htmlFor="post-summary" className="admin-label">摘要</label>
-            <textarea
-              id="post-summary"
-              value={summary}
-              onChange={(event) => {
-                setSummary(event.target.value);
-                markDirty();
-              }}
-              maxLength={500}
-              rows={2}
-              placeholder="用于列表与搜索结果的摘要，可留空"
-              className="admin-textarea min-h-[72px]"
-            />
-            <p className="admin-hint">{summary.length} / 500</p>
-          </div>
-
-          <div className="grid gap-4 md:grid-cols-[minmax(0,220px)_minmax(0,1fr)]">
-            <div>
-              <label htmlFor="post-category" className="admin-label">分类</label>
-              <select
-                id="post-category"
-                value={categoryId}
-                onChange={(event) => {
-                  setCategoryId(event.target.value);
-                  markDirty();
-                }}
-                className="admin-select"
-              >
-                <option value="">未分类</option>
-                {categories.map((category) => (
-                  <option key={category.id} value={category.id}>{category.name}</option>
-                ))}
-              </select>
-            </div>
-            <div>
-              <div className="mb-1.5 flex items-center justify-between gap-2">
-                <span className="admin-label mb-0">标签</span>
-                <Link href="/admin/tags" className="text-[10px] text-sky-700 hover:underline dark:text-sky-300">管理标签</Link>
-              </div>
-              {tags.length === 0 ? (
-                <p className="text-xs text-[color:var(--muted)]">还没有标签，可先在标签管理中创建。</p>
-              ) : (
-                <div className="flex max-h-28 flex-wrap gap-1.5 overflow-y-auto rounded-lg border border-[color:var(--border)] p-2">
-                  {tags.map((tag) => {
-                    const selected = selectedTagIds.includes(tag.id);
-                    return (
-                      <button
-                        key={tag.id}
-                        type="button"
-                        aria-pressed={selected}
-                        onClick={() => toggleTag(tag.id)}
-                        className={cn(
-                          "inline-flex items-center gap-1 rounded-md border px-2 py-1 text-[11px] transition-colors",
-                          selected
-                            ? "border-sky-300 bg-sky-50 text-sky-700 dark:border-sky-700 dark:bg-sky-950/40 dark:text-sky-300"
-                            : "border-[color:var(--border)] text-[color:var(--muted)] hover:border-[color:var(--accent)]",
-                        )}
-                      >
-                        <Tags className="h-3 w-3" aria-hidden />
-                        {tag.name}
-                      </button>
-                    );
-                  })}
-                </div>
-              )}
-            </div>
-          </div>
-
-          <label className="flex w-fit cursor-pointer items-center gap-2 rounded-lg border border-[color:var(--border)] px-3 py-2 text-xs">
-            <input
-              type="checkbox"
-              checked={isPinned}
-              onChange={(event) => {
-                setIsPinned(event.target.checked);
-                markDirty();
-              }}
-              className="h-4 w-4 accent-sky-600"
-            />
-            <Pin className="h-3.5 w-3.5 text-[color:var(--muted)]" aria-hidden />
-            置顶文章
-          </label>
-        </section>
+        <PostMetadataFields
+          title={title}
+          slug={slug}
+          summary={summary}
+          categoryId={categoryId}
+          selectedTagIds={selectedTagIds}
+          isPinned={isPinned}
+          canEditSlug={canEditSlug}
+          categories={categories}
+          tags={tags}
+          onTitleChange={changeTitle}
+          onSlugChange={(value) => {
+            setSlug(value);
+            setSlugTouched(true);
+            markDirty();
+          }}
+          onSummaryChange={(value) => {
+            setSummary(value);
+            markDirty();
+          }}
+          onCategoryChange={(value) => {
+            setCategoryId(value);
+            markDirty();
+          }}
+          onToggleTag={toggleTag}
+          onPinnedChange={(value) => {
+            setIsPinned(value);
+            markDirty();
+          }}
+        />
       ) : null}
 
-      <section
-        className={cn(
-          "admin-card flex min-h-0 flex-col overflow-hidden",
-          fullscreen ? "mt-2 flex-1" : "h-[calc(100dvh-250px)] min-h-[540px] max-h-[920px]",
-        )}
-      >
-        <div className="flex items-center gap-1 border-b border-[color:var(--border)] p-1.5 md:hidden" role="tablist" aria-label="编辑器视图">
-          <button
-            type="button"
-            role="tab"
-            aria-selected={mobileTab === "edit"}
-            onClick={() => setMobileTab("edit")}
-            className={cn("flex h-8 flex-1 items-center justify-center gap-1 rounded-md text-xs", mobileTab === "edit" ? "bg-[color:var(--surface-subtle)] font-medium" : "text-[color:var(--muted)]")}
-          >
-            <Code2 className="h-3.5 w-3.5" aria-hidden />
-            编辑
-          </button>
-          <button
-            type="button"
-            role="tab"
-            aria-selected={mobileTab === "preview"}
-            onClick={() => setMobileTab("preview")}
-            className={cn("flex h-8 flex-1 items-center justify-center gap-1 rounded-md text-xs", mobileTab === "preview" ? "bg-[color:var(--surface-subtle)] font-medium" : "text-[color:var(--muted)]")}
-          >
-            <Eye className="h-3.5 w-3.5" aria-hidden />
-            预览
-          </button>
-        </div>
-
-        <div
-          ref={splitRef}
-          className="admin-split min-h-0 flex-1"
-          style={{ "--split": `${split}%` } as CSSProperties}
-        >
-          <div className={cn("min-h-0 flex-col", mobileTab === "edit" ? "flex" : "hidden", "md:flex")}>
-            <div className="flex flex-wrap items-center gap-0.5 border-b border-[color:var(--border)] bg-[color:var(--surface-subtle)] px-1.5 py-1">
-              <ToolButton label="粗体" onClick={() => insertInline("**", "**", "粗体文本")}><Bold className="h-3.5 w-3.5" aria-hidden /></ToolButton>
-              <ToolButton label="斜体" onClick={() => insertInline("*", "*", "斜体文本")}><Italic className="h-3.5 w-3.5" aria-hidden /></ToolButton>
-              <ToolButton label="一级标题" onClick={() => insertBlock("# ", "", "标题")}><Heading1 className="h-3.5 w-3.5" aria-hidden /></ToolButton>
-              <ToolButton label="二级标题" onClick={() => insertBlock("## ", "", "标题")}><Heading2 className="h-3.5 w-3.5" aria-hidden /></ToolButton>
-              <ToolButton label="无序列表" onClick={() => insertBlock("- ", "", "列表项")}><List className="h-3.5 w-3.5" aria-hidden /></ToolButton>
-              <ToolButton label="表格" onClick={() => insertSnippet("\n| 列 1 | 列 2 |\n| --- | --- |\n| 内容 | 内容 |\n")}><Table2 className="h-3.5 w-3.5" aria-hidden /></ToolButton>
-              <ToolButton label="代码块" onClick={() => insertSnippet("\n```text\n代码\n```\n")}><Code2 className="h-3.5 w-3.5" aria-hidden /></ToolButton>
-              <ToolButton label="公式" onClick={() => insertSnippet("\n$$\nE = mc^2\n$$\n")}><Sigma className="h-3.5 w-3.5" aria-hidden /></ToolButton>
-              <ToolButton label="流程图" onClick={() => insertSnippet("\n```mermaid\nflowchart TD\n  A[开始] --> B[结束]\n```\n")}><Workflow className="h-3.5 w-3.5" aria-hidden /></ToolButton>
-              <span className="ml-auto hidden items-center gap-1 px-1 text-[10px] text-[color:var(--muted)] xl:flex">
-                <Columns2 className="h-3 w-3" aria-hidden />
-                拖动分隔条调整比例
-              </span>
-            </div>
-            <textarea
-              ref={textareaRef}
-              value={content}
-              onChange={(event) => {
-                setContent(event.target.value);
-                markDirty();
-              }}
-              onKeyDown={handleKeyDown}
-              spellCheck={false}
-              aria-label="Markdown 源码"
-              placeholder="## 什么是 API?&#10;&#10;API 是软件之间的接口契约。&#10;&#10;```http&#10;GET /api/posts&#10;```"
-              className="admin-editor-textarea min-h-0 flex-1"
-            />
-            <div className="flex items-center justify-between gap-2 border-t border-[color:var(--border)] px-3 py-1.5 text-[10px] text-[color:var(--muted)]">
-              <span>{content.length} 字符</span>
-              <span>{byteLength(content)} / {MAX_CONTENT_BYTES} 字节</span>
-            </div>
-          </div>
-
-          <div
-            role="separator"
-            aria-orientation="vertical"
-            aria-label="调整源码与预览宽度"
-            aria-valuemin={30}
-            aria-valuemax={70}
-            aria-valuenow={split}
-            tabIndex={0}
-            onPointerDown={(event) => {
-              event.preventDefault();
-              setDragging(true);
-            }}
-            onKeyDown={(event) => {
-              if (event.key === "ArrowLeft") setSplit((value) => Math.max(30, value - 2));
-              if (event.key === "ArrowRight") setSplit((value) => Math.min(70, value + 2));
-            }}
-            className={cn(
-              "admin-split-divider relative cursor-col-resize touch-none bg-[color:var(--border)]",
-              dragging && "bg-[color:var(--accent)]",
-            )}
-          >
-            <span className="absolute left-1/2 top-1/2 h-8 w-1 -translate-x-1/2 -translate-y-1/2 rounded-full bg-[color:var(--muted)] opacity-35" aria-hidden />
-          </div>
-
-          <div className={cn("min-h-0 flex-col", mobileTab === "preview" ? "flex" : "hidden", "md:flex")}>
-            <div className="flex items-center justify-between gap-2 border-b border-[color:var(--border)] bg-[color:var(--surface-subtle)] px-3 py-2">
-              <div className="flex items-center gap-1.5 text-[11px] font-medium">
-                <Eye className="h-3.5 w-3.5 text-[color:var(--muted)]" aria-hidden />
-                实时预览
-              </div>
-              <span className="text-[10px] text-[color:var(--muted)]">
-                {previewState === "loading" ? "正在更新…" : previewState === "error" ? "预览失败" : "与公开页面同一渲染器"}
-              </span>
-            </div>
-            <div className="min-h-0 flex-1 overflow-y-auto">
-              {content.trim() ? (
-                previewState === "error" ? (
-                  <div className="p-5 text-xs text-[color:var(--danger)]">预览生成失败，请检查内容或稍后重试。源码不受影响。</div>
-                ) : previewHtml ? (
-                  <MarkdownPreview html={previewHtml} />
-                ) : (
-                  <div className="p-5 text-xs text-[color:var(--muted)]">正在生成预览…</div>
-                )
-              ) : (
-                <div className="p-5 text-xs leading-6 text-[color:var(--muted)]">
-                  开始输入 Markdown 后，这里会显示与公开文章一致的安全渲染结果。
-                  <br />
-                  支持 GFM、KaTeX、Mermaid、代码高亮与脚注。
-                </div>
-              )}
-            </div>
-          </div>
-        </div>
-      </section>
+      <MarkdownEditorWorkspace
+        fullscreen={fullscreen}
+        mobileTab={mobileTab}
+        onMobileTabChange={setMobileTab}
+        splitRef={splitRef}
+        split={split}
+        onSplitChange={setSplit}
+        dragging={dragging}
+        onDraggingChange={setDragging}
+        content={content}
+        contentBytes={byteLength(content)}
+        maxContentBytes={MAX_CONTENT_BYTES}
+        onContentChange={(value) => {
+          setContent(value);
+          markDirty();
+        }}
+        onKeyDown={handleKeyDown}
+        textareaRef={textareaRef}
+        previewState={previewState}
+        previewHtml={previewHtml}
+        onInsertInline={insertInline}
+        onInsertBlock={insertBlock}
+        onInsertSnippet={insertSnippet}
+      />
 
       <div className={cn("sticky bottom-0 z-30 -mx-1 border-t border-[color:var(--border)] bg-[color:var(--background)]/95 px-2 py-2 backdrop-blur md:hidden", fullscreen && "fixed inset-x-0 bottom-0 mx-0")}>
         <div className="flex items-center gap-2">
@@ -808,16 +660,3 @@ export function PostEditor({
   );
 }
 
-function ToolButton({ label, onClick, children }: { label: string; onClick: () => void; children: ReactNode }) {
-  return (
-    <button
-      type="button"
-      onClick={onClick}
-      title={label}
-      aria-label={label}
-      className="inline-flex h-7 min-w-7 items-center justify-center rounded-md px-1.5 text-[color:var(--muted)] hover:bg-[color:var(--card)] hover:text-[color:var(--foreground)]"
-    >
-      {children}
-    </button>
-  );
-}

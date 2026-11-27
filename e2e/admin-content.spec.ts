@@ -74,6 +74,15 @@ test("文章管理、Markdown 编辑、自动保存、发布、归档与恢复",
   await page.fill('textarea[aria-label="Markdown 源码"]', firstContent);
   await expect(page.locator(".article-body h2")).toContainText("验收范围", { timeout: 30_000 });
 
+  let leaveMessage = "";
+  page.once("dialog", async (dialog) => {
+    leaveMessage = dialog.message();
+    await dialog.dismiss();
+  });
+  await page.getByRole("link", { name: "管理标签", exact: true }).click();
+  await expect(page).toHaveURL(/\/admin\/posts\/new$/);
+  expect(leaveMessage).toContain("未保存");
+
   await page.getByRole("button", { name: "保存草稿" }).first().click();
   await expect(page).toHaveURL(/\/admin\/posts\/[0-9a-f-]{36}$/, { timeout: 30_000 });
   await expect(page.getByText(/已保存 \d{2}:\d{2}/)).toBeVisible();
@@ -150,6 +159,37 @@ test("文章管理、Markdown 编辑、自动保存、发布、归档与恢复",
   await expect(page.getByRole("heading", { name: "操作审计" })).toBeVisible();
   await expect(page.getByText("content.post.archive").first()).toBeVisible();
   await page.screenshot({ path: `${SHOT_DIR}/audit-desktop.png`, fullPage: true });
+});
+
+test("首次保存期间的新输入不会因跳转丢失", async ({ page }) => {
+  await login(page);
+  await page.goto("/admin/posts/new");
+  const stamp = Date.now().toString();
+  await page.fill("#post-title", `首次保存竞态 ${stamp}`);
+  await page.fill("#post-slug", `first-save-${stamp}`);
+  await page.fill('textarea[aria-label="Markdown 源码"]', "第一段：保存请求已发出。");
+
+  let release!: () => void;
+  const gate = new Promise<void>((resolve) => { release = resolve; });
+  await page.route("**/admin/posts/new", async (route) => {
+    const request = route.request();
+    if (request.method() === "POST" && request.headers()["next-action"]) {
+      await gate;
+    }
+    await route.continue();
+  });
+
+  const requestSeen = page.waitForRequest(
+    (request) => request.method() === "POST" && request.url().includes("/admin/posts/new"),
+  );
+  await page.getByRole("button", { name: "保存草稿" }).first().click();
+  await requestSeen;
+  await page.fill('textarea[aria-label="Markdown 源码"]', "第一段：保存请求已发出。\n\n第二段：请求返回前继续输入。");
+  release();
+
+  await expect(page).toHaveURL(/\/admin\/posts\/[0-9a-f-]{36}$/, { timeout: 30_000 });
+  await expect(page.locator('textarea[aria-label="Markdown 源码"]')).toHaveValue(/第二段：请求返回前继续输入/);
+  await page.unroute("**/admin/posts/new");
 });
 
 test("Markdown 预览接口要求管理员会话、CSRF 与同源，并清洗恶意 HTML", async ({ page, browser }) => {
