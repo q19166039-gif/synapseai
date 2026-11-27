@@ -65,11 +65,11 @@ trap 'on_error $LINENO' ERR
 
 COMPOSE_FILE="${COMPOSE_FILE:-compose.prod.yaml}"
 [ -f "$COMPOSE_FILE" ] || COMPOSE_FILE=compose.yaml
+ENV_FILE="${ENV_FILE:-.env}"
+STATE_DIR="${STATE_DIR:-state}"
 
-compose_args=(-f "$COMPOSE_FILE")
-for f in .env state/images.env; do
-  [ -f "$f" ] && compose_args+=(--env-file "$f")
-done
+compose_args=(-f "$COMPOSE_FILE" --env-file "$ENV_FILE")
+[ -f "$STATE_DIR/images.env" ] && compose_args+=(--env-file "$STATE_DIR/images.env")
 
 docker compose "${compose_args[@]}" exec -T postgres sh -c 'pg_dump -U "$POSTGRES_USER" -d "$POSTGRES_DB" -Fc' > "$OUT/db.dump"
 [ -s "$OUT/db.dump" ] || { echo "备份失败：db.dump 为空"; exit 1; }
@@ -77,7 +77,13 @@ chmod 600 "$OUT/db.dump"
 
 # 归档格式可读性校验：不只看文件非空，还要让 pg_restore 真正解析目录。
 docker compose "${compose_args[@]}" exec -T postgres pg_restore -l < "$OUT/db.dump" > "$OUT/db.restore-list.txt"
-grep -q "TABLE DATA" "$OUT/db.restore-list.txt" || { echo "备份失败：dump 中没有 TABLE DATA"; exit 1; }
+if ! grep -q "TABLE DATA" "$OUT/db.restore-list.txt"; then
+  # 首次部署/空库也是合法备份：确认数据库确实没有业务表；有表却缺 TABLE DATA 才是坏 dump。
+  table_count="$(docker compose "${compose_args[@]}" exec -T postgres sh -c \
+    'psql -U "$POSTGRES_USER" -d "$POSTGRES_DB" -Atc "SELECT count(*) FROM pg_tables WHERE schemaname NOT IN ('"'"'pg_catalog'"'"','"'"'information_schema'"'"')"')"
+  [ "$table_count" = "0" ] || { echo "备份失败：dump 中没有 TABLE DATA，但数据库存在业务表（count=$table_count）"; exit 1; }
+  echo "备份为空库（无业务表），dump 目录可解析，继续"
+fi
 chmod 600 "$OUT/db.restore-list.txt"
 
 tar czf "$OUT/volumes.tar.gz" -C data . 2>/dev/null || true
@@ -85,10 +91,10 @@ if [ -f "$OUT/volumes.tar.gz" ]; then chmod 600 "$OUT/volumes.tar.gz"; fi
 
 # 配置/发布状态含 .env 等凭据，归档本身 600，临时目录 700；不打印文件内容。
 CONFIG_FILES=()
-for f in .env Caddyfile compose.prod.yaml state/release.json state/deploy-state.json state/images.env state/deploy-history.log; do
+for f in "$ENV_FILE" Caddyfile compose.prod.yaml "$STATE_DIR/release.json" "$STATE_DIR/deploy-state.json" "$STATE_DIR/images.env" "$STATE_DIR/deploy-history.log"; do
   [ -f "$f" ] && CONFIG_FILES+=("$f")
 done
-[ -d state/manifests ] && CONFIG_FILES+=("state/manifests")
+[ -d "$STATE_DIR/manifests" ] && CONFIG_FILES+=("$STATE_DIR/manifests")
 if [ "${#CONFIG_FILES[@]}" -gt 0 ]; then
   tar czf "$OUT/config.tar.gz" -- "${CONFIG_FILES[@]}"
   chmod 600 "$OUT/config.tar.gz"

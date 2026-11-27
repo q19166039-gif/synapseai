@@ -160,6 +160,7 @@ log "运行镜像 ID 校验通过: $RUNNING_ID"
 persist_images "$IMAGE_REF" "$APP_IMAGE_DIGEST" "$MIGRATE_IMAGE" "$MIGRATE_IMAGE_DIGEST"
 write_release "$IMAGE_REF" "$APP_IMAGE_DIGEST" "${APP_COMMIT:-unknown}" "manual-rollback" \
   "$MIGRATE_IMAGE" "$MIGRATE_IMAGE_DIGEST"
+MIGRATION_STATE="applied"
 set_state SUCCESS "rolled-back" "回滚至 $IMAGE_REF"
 
 log "回滚成功（仅镜像回退，数据库结构未变更）"

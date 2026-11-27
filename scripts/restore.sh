@@ -18,10 +18,10 @@ ACTUAL="$(sha256sum "$DIR/db.dump" | awk '{print $1}')"
 
 COMPOSE_FILE="${COMPOSE_FILE:-compose.prod.yaml}"
 [ -f "$COMPOSE_FILE" ] || COMPOSE_FILE=compose.yaml
-compose_args=(-f "$COMPOSE_FILE")
-for f in .env state/images.env; do
-  [ -f "$f" ] && compose_args+=(--env-file "$f")
-done
+ENV_FILE="${ENV_FILE:-.env}"
+STATE_DIR="${STATE_DIR:-state}"
+compose_args=(-f "$COMPOSE_FILE" --env-file "$ENV_FILE")
+[ -f "$STATE_DIR/images.env" ] && compose_args+=(--env-file "$STATE_DIR/images.env")
 
 DB_NAME="$(docker compose "${compose_args[@]}" exec -T postgres sh -c 'printf "%s" "$POSTGRES_DB"')"
 case "$DB_NAME" in

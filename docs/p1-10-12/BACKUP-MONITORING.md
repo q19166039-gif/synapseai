@@ -10,11 +10,13 @@
 ./scripts/backup.sh --weekly   # 每周
 ```
 
+脚本与 `deploy.sh` 共用 `ENV_FILE` / `STATE_DIR` / `COMPOSE_FILE` 覆盖；默认分别为 `.env` / `state` / `compose.prod.yaml`。
+
 产物目录 `backups/<UTC 时间戳>/`：
 
 - `db.dump`：`pg_dump -Fc`，600
-- `db.restore-list.txt`：容器内 `pg_restore -l` 解析结果，要求含 `TABLE DATA`
-- `config.tar.gz`：`.env`、Caddyfile、compose、release/state/images/history、`state/manifests`
+- `db.restore-list.txt`：容器内 `pg_restore -l` 解析结果；正常库要求含 `TABLE DATA`，空库需确认业务表计数为 0
+- `config.tar.gz`：`ENV_FILE`、Caddyfile、compose、release/state/images/history、`STATE_DIR/manifests`
 - `SHA256SUMS`：自校验
 - 可选 `volumes.tar.gz`
 
@@ -35,7 +37,7 @@
 `scripts/restore.sh <dir> --yes-confirm`：
 
 1. 校验 `SHA256SUMS` 中的 `db.dump`。
-2. 读取 compose 的 `POSTGRES_DB`。
+2. 读取 compose 的 `POSTGRES_DB`（支持 `ENV_FILE` / `STATE_DIR` / `COMPOSE_FILE` 覆盖）。
 3. 库名不含 `test`/`drill` 时，必须显式 `RESTORE_ALLOW_PRODUCTION=1`。
 4. 仍要求 `--yes-confirm`。
 5. `pg_restore --clean --if-exists`。

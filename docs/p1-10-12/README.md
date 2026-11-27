@@ -34,9 +34,9 @@
 | 恢复演练 | 通过，7 表行数与字段哈希一致，唯一约束/外键仍生效 | `db-restore-drill.sh --mode direct` |
 | 监控脚本 | 8/10 通过；`cloudflared` 与 `journal_disk` 为本地环境预期失败 | `monitor.sh` 本地 3100 |
 | 生产库保护 | 拒绝恢复，退出 1 | `restore.sh` 对非 test/drill 库名拦截 |
-| ARM64 容器 | 由 PR CI 构建与检查 | 本批次未在本地完成镜像级验证 |
-| 部署/回滚演练 | 未在本批次执行 | 不触发生产；等待审查与后续部署授权 |
-| 从仓库重建环境 | 未完整执行 | 本地以独立 PostgreSQL + 生产构建覆盖核心链路 |
+| ARM64 容器 | 未完成 | PR CI `arm64-runtime` 因 GitHub 账户支付/额度失败未启动 |
+| 部署/回滚演练 | **通过** | 本地隔离 compose：空库首次部署、重复部署、dry-run、recover、rollback、锁权限收紧 |
+| 从仓库重建环境 | 部分通过 | 用仓库源码构建 app/migrator 镜像并在空库完成首次部署；基础镜像使用加速地址，未覆盖 ARM64 与公网 TLS |
 
 ## 生产影响
 
