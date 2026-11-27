@@ -38,6 +38,8 @@ export function AdminNavigationGuard(): null {
           window.history.go(editorHistoryIndex - target);
           return;
         }
+        const editorPath = new URL(guard?.url ?? "/admin", window.location.origin).pathname;
+        if (window.location.pathname !== editorPath) return;
         window.location.reload();
         return;
       }
@@ -49,14 +51,17 @@ export function AdminNavigationGuard(): null {
       if (target !== null && editorHistoryIndex !== null && target !== editorHistoryIndex) {
         restoring = true;
         window.history.go(editorHistoryIndex - target);
+        const editorPath = new URL(guard.url, window.location.origin).pathname;
         window.setTimeout(() => {
-          if (!restoring) return;
-          window.location.assign(guard.url);
-        }, 800);
+          // go 回到编辑器但未触发 popstate 时，补一次完整刷新；绝不导航到别的页面。
+          if (restoring && window.location.pathname === editorPath) window.location.reload();
+        }, 250);
         return;
       }
 
-      // 无法读取 Navigation API 时退回重新打开编辑器 URL。
+      // 无法读取 Navigation API 或历史索引已回到编辑器时，直接重开编辑器。
+      // 用户已经确认“取消离开”，恢复期跳过 beforeunload 的二次确认。
+      restoring = true;
       window.location.assign(guard.url);
     };
     window.addEventListener("popstate", handler);

@@ -254,11 +254,9 @@ export function PostEditor({
           beginNavigation();
           router.replace(`/admin/posts/${result.id ?? postId}`);
         }
-        try {
+        if (revisionRef.current === requestRevision) {
           removeDraft(`synapse-admin-draft:${result.id ?? postId ?? "new"}`);
           removeDraft("synapse-admin-draft:new");
-        } catch {
-          // ignore storage failures
         }
         if (result.status) setStatus(result.status);
         if (result.updatedAt) {
@@ -350,7 +348,10 @@ export function PostEditor({
         }
         const checkpoint = draftSignature(draft);
         const merged = existing.some((item) => draftSignature(item) === checkpoint) ? existing : [...existing, draft];
-        writeDraft(conflictKey, JSON.stringify(merged));
+        if (!writeDraft(conflictKey, JSON.stringify(merged))) {
+          setError("无法持久化冲突草稿，已保留原草稿，请勿关闭页面并复制备份。");
+          return;
+        }
         removeDraft(draftKey);
         setConflictDrafts(merged);
         return;
