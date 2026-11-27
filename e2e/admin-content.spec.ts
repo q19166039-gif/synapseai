@@ -367,6 +367,30 @@ test("sessionStorage 不可用时取消后退仍保留草稿", async ({ page }) 
   }
 });
 
+
+test("取消前进也会回到编辑器并保留正文", async ({ page }) => {
+  await login(page);
+  await page.goto("/admin/posts");
+  const firstLink = page.locator('table tbody tr a[href^="/admin/posts/"]').first();
+  await expect(firstLink).toBeVisible();
+  await firstLink.click();
+  await expect(page).toHaveURL(/\/admin\/posts\/[0-9a-f-]{36}$/);
+  const postId = page.url().split("/").pop() ?? "";
+
+  await page.getByRole("link", { name: "标签管理" }).click();
+  await expect(page).toHaveURL(/\/admin\/tags$/);
+  await page.goBack();
+  await expect(page).toHaveURL(new RegExp(`/admin/posts/${postId}$`));
+
+  const textarea = page.locator('textarea[aria-label="Markdown 源码"]');
+  const unique = "取消前进草稿：必须回到编辑器而不是继续前进。";
+  await textarea.fill(unique);
+  page.once("dialog", (dialog) => dialog.dismiss());
+  await page.evaluate(() => window.history.forward());
+  await expect(page).toHaveURL(new RegExp(`/admin/posts/${postId}$`), { timeout: 10_000 });
+  await expect(textarea).toHaveValue(unique);
+});
+
 test("Markdown 预览接口要求管理员会话、CSRF 与同源，并清洗恶意 HTML", async ({ page, browser }) => {
   await login(page);
   await page.goto("/admin/posts/new");

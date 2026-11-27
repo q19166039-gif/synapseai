@@ -17,7 +17,7 @@ import { useCallback, useEffect, useRef, useState, type KeyboardEvent as ReactKe
 import type { PostStatus } from "@/generated/prisma/enums";
 import { formatAdminTime } from "@/lib/admin-format";
 import { readDraft, removeDraft, writeDraft } from "@/lib/admin-draft-storage";
-import { isAdminNavigationRestoring } from "@/components/admin/navigation-guard";
+import { isAdminNavigationRestoring, setAdminEditorHistoryIndex } from "@/components/admin/navigation-guard";
 import { cn } from "@/lib/utils";
 import { PostStatusBadge } from "@/components/admin/content-ui";
 import { PostMetadataFields } from "@/components/admin/post-editor-fields";
@@ -67,6 +67,20 @@ interface DraftSnapshot {
   isPinned?: boolean;
   baseUpdatedAt?: string | null;
 }
+
+function draftSignature(draft: DraftSnapshot): string {
+  return JSON.stringify({
+    title: draft.title ?? "",
+    slug: draft.slug ?? "",
+    summary: draft.summary ?? "",
+    content: draft.content ?? "",
+    categoryId: draft.categoryId ?? null,
+    tagIds: [...(draft.tagIds ?? [])].sort(),
+    isPinned: Boolean(draft.isPinned),
+    baseUpdatedAt: draft.baseUpdatedAt ?? null,
+  });
+}
+
 type Operation = "save" | "autosave" | "publish" | "archive" | "restore";
 
 function suggestSlug(title: string): string {
@@ -282,6 +296,10 @@ export function PostEditor({
   }, [postId, dirty, saveState, persist]);
 
   useEffect(() => {
+    setAdminEditorHistoryIndex();
+  }, []);
+
+  useEffect(() => {
     const handler = (event: BeforeUnloadEvent) => {
       if (!dirtyRef.current || isAdminNavigationRestoring()) return;
       event.preventDefault();
@@ -330,9 +348,8 @@ export function PostEditor({
         } catch {
           existing = [];
         }
-        const merged = existing.some((item) => item.content === draft.content && item.title === draft.title)
-          ? existing
-          : [...existing, draft];
+        const checkpoint = draftSignature(draft);
+        const merged = existing.some((item) => draftSignature(item) === checkpoint) ? existing : [...existing, draft];
         writeDraft(conflictKey, JSON.stringify(merged));
         removeDraft(draftKey);
         setConflictDrafts(merged);
