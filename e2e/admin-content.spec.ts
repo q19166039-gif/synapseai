@@ -82,6 +82,7 @@ test("文章管理、Markdown 编辑、自动保存、发布、归档与恢复",
   await page.getByRole("link", { name: "管理标签", exact: true }).click();
   await expect(page).toHaveURL(/\/admin\/posts\/new$/);
   expect(leaveMessage).toContain("未保存");
+  await expect(page.locator('textarea[aria-label="Markdown 源码"]')).toHaveValue(firstContent);
 
   await page.getByRole("button", { name: "保存草稿" }).first().click();
   await expect(page).toHaveURL(/\/admin\/posts\/[0-9a-f-]{36}$/, { timeout: 30_000 });
@@ -189,7 +190,64 @@ test("首次保存期间的新输入不会因跳转丢失", async ({ page }) => 
 
   await expect(page).toHaveURL(/\/admin\/posts\/[0-9a-f-]{36}$/, { timeout: 30_000 });
   await expect(page.locator('textarea[aria-label="Markdown 源码"]')).toHaveValue(/第二段：请求返回前继续输入/);
+  const dbUrl = process.env.DATABASE_URL;
+  if (!dbUrl) throw new Error("E2E 需要 DATABASE_URL");
+  const db = new Client({ connectionString: dbUrl });
+  await db.connect();
+  try {
+    const result = await db.query<{ content: string }>("select content from posts where slug=$1", [`first-save-${stamp}`]);
+    expect(result.rows[0]?.content).toContain("第二段：请求返回前继续输入");
+  } finally {
+    await db.end().catch(() => {});
+  }
   await page.unroute("**/admin/posts/new");
+});
+
+test("浏览器后退会确认且取消后保留未保存正文", async ({ page }) => {
+  await login(page);
+  await page.goto("/admin/posts");
+  await page.getByRole("link", { name: "新建文章" }).click();
+  await expect(page).toHaveURL(/\/admin\/posts\/new$/);
+  await page.fill("#post-title", `后退保护 ${suffix}`);
+  const body = "后退保护：这段正文不能因为浏览器后退而丢失。";
+  await page.fill('textarea[aria-label="Markdown 源码"]', body);
+  await expect(page.getByText("有未保存更改")).toBeVisible();
+
+  let message = "";
+  page.once("dialog", async (dialog) => {
+    message = dialog.message();
+    await dialog.dismiss();
+  });
+  await page.evaluate(() => window.history.back());
+  await expect(page).toHaveURL(/\/admin\/posts\/new$/, { timeout: 10_000 });
+  expect(message).toContain("未保存");
+  await expect(page.locator('textarea[aria-label="Markdown 源码"]')).toHaveValue(body);
+});
+
+test("首次保存后的详情导航期间编辑被锁定", async ({ page }) => {
+  await login(page);
+  await page.goto("/admin/posts/new");
+  const stamp = Date.now().toString();
+  await page.fill("#post-title", `导航锁 ${stamp}`);
+  await page.fill("#post-slug", `nav-lock-${stamp}`);
+  await page.fill('textarea[aria-label="Markdown 源码"]', "保存成功后等待详情页。");
+
+  let release!: () => void;
+  const gate = new Promise<void>((resolve) => { release = resolve; });
+  await page.route(/\/admin\/posts\/[0-9a-f-]{36}(?:\?.*)?$/, async (route) => {
+    const request = route.request();
+    if (request.method() === "GET" && request.headers()["rsc"] === "1") {
+      await gate;
+    }
+    await route.continue();
+  });
+
+  await page.getByRole("button", { name: "保存草稿" }).first().click();
+  await expect(page.getByText("正在打开文章…")).toBeVisible({ timeout: 30_000 });
+  await expect(page.locator('textarea[aria-label="Markdown 源码"]')).toBeDisabled();
+  release();
+  await expect(page).toHaveURL(/\/admin\/posts\/[0-9a-f-]{36}$/, { timeout: 30_000 });
+  await page.unroute(/\/admin\/posts\/[0-9a-f-]{36}(?:\?.*)?$/);
 });
 
 test("Markdown 预览接口要求管理员会话、CSRF 与同源，并清洗恶意 HTML", async ({ page, browser }) => {

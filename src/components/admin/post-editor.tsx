@@ -19,6 +19,7 @@ import { formatAdminTime } from "@/lib/admin-format";
 import { cn } from "@/lib/utils";
 import { PostStatusBadge } from "@/components/admin/content-ui";
 import { PostMetadataFields } from "@/components/admin/post-editor-fields";
+import { setAdminLeaveGuard } from "@/components/admin/navigation-guard";
 import { MarkdownEditorWorkspace } from "@/components/admin/post-editor-workspace";
 import { Button } from "@/components/ui/button";
 import { savePostAction, type PostActionResult } from "@/server/content/admin-actions";
@@ -135,13 +136,24 @@ export function PostEditor({
   const previewSeqRef = useRef(0);
   const previewAbortRef = useRef<AbortController | null>(null);
   const pendingNavigateRef = useRef(false);
+  const navigationLockedRef = useRef(false);
+  const currentUrlRef = useRef("");
+  const draftLoadedRef = useRef(false);
+  const [navigationLocked, setNavigationLocked] = useState(false);
+  const [draftRestored, setDraftRestored] = useState(false);
 
   const markDirty = useCallback(() => {
+    if (navigationLockedRef.current) return;
     revisionRef.current += 1;
     dirtyRef.current = true;
     setDirty(true);
     setSaveState((current) => (current === "saving" ? current : "dirty"));
     setError(null);
+  }, []);
+
+  const beginNavigation = useCallback(() => {
+    navigationLockedRef.current = true;
+    setNavigationLocked(true);
   }, []);
 
   const persist = useCallback(
@@ -200,6 +212,7 @@ export function PostEditor({
         if (result.id && !postId) {
           setPostId(result.id);
           if (revisionRef.current === requestRevision) {
+            beginNavigation();
             router.replace(`/admin/posts/${result.id}`);
           } else {
             // A newer edit arrived while the create request was in flight. Keep the
@@ -209,7 +222,13 @@ export function PostEditor({
           }
         } else if (pendingNavigateRef.current && revisionRef.current === requestRevision) {
           pendingNavigateRef.current = false;
+          beginNavigation();
           router.replace(`/admin/posts/${result.id ?? postId}`);
+        }
+        try {
+          window.sessionStorage.removeItem(`synapse-admin-draft:${result.id ?? postId ?? "new"}`);
+        } catch {
+          // ignore storage failures
         }
         if (result.status) setStatus(result.status);
         if (result.updatedAt) {
@@ -234,7 +253,7 @@ export function PostEditor({
         setBusyAction(null);
       }
     },
-    [categoryId, content, csrfToken, isPinned, postId, router, selectedTagIds, slug, status, summary, title, updatedAt],
+    [beginNavigation, categoryId, content, csrfToken, isPinned, postId, router, selectedTagIds, slug, status, summary, title, updatedAt],
   );
 
   useEffect(() => {
@@ -255,6 +274,88 @@ export function PostEditor({
     window.addEventListener("beforeunload", handler);
     return () => window.removeEventListener("beforeunload", handler);
   }, []);
+
+  useEffect(() => {
+    currentUrlRef.current = window.location.href;
+  }, []);
+
+  const draftKey = postId ? `synapse-admin-draft:${postId}` : "synapse-admin-draft:new";
+
+  useEffect(() => {
+    if (draftLoadedRef.current) return;
+    draftLoadedRef.current = true;
+    try {
+      const raw = window.sessionStorage.getItem(draftKey);
+      if (!raw) return;
+      const draft = JSON.parse(raw) as {
+        title?: string;
+        slug?: string;
+        summary?: string;
+        content?: string;
+        categoryId?: string;
+        tagIds?: string[];
+        isPinned?: boolean;
+        baseUpdatedAt?: string | null;
+      };
+      if (postId && updatedAt && draft.baseUpdatedAt && draft.baseUpdatedAt !== updatedAt) return;
+      if (
+        draft.title === title &&
+        draft.slug === slug &&
+        draft.summary === summary &&
+        draft.content === content &&
+        (!draft.categoryId || draft.categoryId === categoryId) &&
+        (!draft.tagIds || draft.tagIds.join(",") === selectedTagIds.join(",")) &&
+        Boolean(draft.isPinned) === isPinned
+      ) {
+        return;
+      }
+      if (draft.title !== undefined) setTitle(draft.title);
+      if (draft.slug !== undefined) {
+        setSlug(draft.slug);
+        setSlugTouched(true);
+      }
+      if (draft.summary !== undefined) setSummary(draft.summary);
+      if (draft.content !== undefined) setContent(draft.content);
+      if (draft.categoryId !== undefined) setCategoryId(draft.categoryId);
+      if (draft.tagIds) setSelectedTagIds(draft.tagIds);
+      if (draft.isPinned !== undefined) setIsPinned(draft.isPinned);
+      markDirty();
+      setDraftRestored(true);
+    } catch {
+      // 损坏的草稿快照不应阻止编辑器打开。
+    }
+  }, [categoryId, content, draftKey, isPinned, markDirty, postId, selectedTagIds, slug, summary, title, updatedAt]);
+
+  useEffect(() => {
+    if (!dirty || navigationLocked) return;
+    try {
+      window.sessionStorage.setItem(
+        draftKey,
+        JSON.stringify({
+          title,
+          slug,
+          summary,
+          content,
+          categoryId,
+          tagIds: selectedTagIds,
+          isPinned,
+          baseUpdatedAt: updatedAt ?? null,
+        }),
+      );
+    } catch {
+      // 存储配额或隐私模式失败时仍保持原有导航确认。
+    }
+  }, [categoryId, content, dirty, draftKey, isPinned, navigationLocked, selectedTagIds, slug, summary, title, updatedAt]);
+
+  useEffect(() => {
+    setAdminLeaveGuard({ dirty, url: currentUrlRef.current });
+    return () => setAdminLeaveGuard(null);
+  }, [dirty]);
+
+  useEffect(() => {
+    if (!navigationLocked) return;
+    if (document.activeElement instanceof HTMLElement) document.activeElement.blur();
+  }, [navigationLocked]);
 
   useEffect(() => {
     if (!dirty) return;
@@ -476,6 +577,19 @@ export function PostEditor({
           : "space-y-4",
       )}
     >
+      {navigationLocked ? (
+        <div
+          role="status"
+          aria-live="assertive"
+          className="fixed inset-0 z-[60] grid place-items-center bg-[color:var(--background)]/85 backdrop-blur-sm"
+        >
+          <div className="flex items-center gap-2 rounded-xl border border-[color:var(--border)] bg-[color:var(--card)] px-4 py-3 text-sm shadow-lg">
+            <LoaderCircle className="h-4 w-4 animate-spin text-sky-600" aria-hidden />
+            正在打开文章…
+          </div>
+        </div>
+      ) : null}
+
       <header className={cn("z-20 bg-[color:var(--background)]", !fullscreen && "sticky top-0 -mx-1 px-1 pb-2")}>
         <div className="flex flex-wrap items-center gap-2 rounded-xl border border-[color:var(--border)] bg-[color:var(--card)] px-3 py-2.5">
           <Link
@@ -561,6 +675,13 @@ export function PostEditor({
         ) : null}
       </header>
 
+      {draftRestored ? (
+        <div role="status" className="flex items-center gap-2 rounded-lg border border-sky-300/70 bg-sky-50 px-3 py-2 text-xs text-sky-800 dark:border-sky-800/60 dark:bg-sky-950/30 dark:text-sky-200">
+          <CheckCircle2 className="h-4 w-4" aria-hidden />
+          已恢复上次未保存的草稿；确认后请保存。
+        </div>
+      ) : null}
+
       {error ? (
         <div role="alert" className="flex flex-wrap items-center gap-2 rounded-lg border border-red-300/70 bg-red-50 px-3 py-2 text-xs text-red-700 dark:border-red-800/60 dark:bg-red-950/30 dark:text-red-300">
           <TriangleAlert className="h-4 w-4" aria-hidden />
@@ -608,6 +729,7 @@ export function PostEditor({
 
       <MarkdownEditorWorkspace
         fullscreen={fullscreen}
+        locked={navigationLocked}
         mobileTab={mobileTab}
         onMobileTabChange={setMobileTab}
         splitRef={splitRef}

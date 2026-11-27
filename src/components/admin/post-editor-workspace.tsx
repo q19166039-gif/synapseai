@@ -9,6 +9,7 @@ export type PreviewState = "idle" | "loading" | "ready" | "error";
 
 type Props = {
   fullscreen: boolean;
+  locked: boolean;
   mobileTab: "edit" | "preview";
   onMobileTabChange: (tab: "edit" | "preview") => void;
   splitRef: RefObject<HTMLDivElement | null>;
@@ -31,6 +32,7 @@ type Props = {
 
 export function MarkdownEditorWorkspace({
   fullscreen,
+  locked,
   mobileTab,
   onMobileTabChange,
   splitRef,
@@ -54,6 +56,7 @@ export function MarkdownEditorWorkspace({
   <section
     className={cn(
       "admin-card flex min-h-0 flex-col overflow-hidden",
+      locked && "pointer-events-none opacity-60",
       fullscreen ? "mt-2 flex-1" : "h-[calc(100dvh-250px)] min-h-[540px] max-h-[920px]",
     )}
   >
@@ -104,6 +107,7 @@ export function MarkdownEditorWorkspace({
         <textarea
           ref={textareaRef}
           value={content}
+          disabled={locked}
           onChange={(event) => onContentChange(event.target.value)}
           onKeyDown={onKeyDown}
           spellCheck={false}
