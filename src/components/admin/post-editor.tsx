@@ -1,7 +1,7 @@
 "use client";
 
 import Link from "next/link";
-import { useRouter } from "next/navigation";
+import { usePathname, useRouter } from "next/navigation";
 import {
   ArchiveRestore,
   ArrowLeft,
@@ -17,11 +17,10 @@ import { useCallback, useEffect, useRef, useState, type KeyboardEvent as ReactKe
 import type { PostStatus } from "@/generated/prisma/enums";
 import { formatAdminTime } from "@/lib/admin-format";
 import { readDraft, removeDraft, writeDraft } from "@/lib/admin-draft-storage";
-import { isAdminNavigationRestoring, setAdminEditorHistoryIndex } from "@/components/admin/navigation-guard";
 import { cn } from "@/lib/utils";
 import { PostStatusBadge } from "@/components/admin/content-ui";
 import { PostMetadataFields } from "@/components/admin/post-editor-fields";
-import { setAdminLeaveGuard } from "@/components/admin/navigation-guard";
+import { authorizeAdminLeave, clearAdminLeaveAuthorization, consumeAdminLeaveAuthorization, setAdminLeaveGuard } from "@/components/admin/navigation-guard";
 import { MarkdownEditorWorkspace } from "@/components/admin/post-editor-workspace";
 import { Button } from "@/components/ui/button";
 import { savePostAction, type PostActionResult } from "@/server/content/admin-actions";
@@ -130,6 +129,7 @@ export function PostEditor({
   csrfToken: string;
 }) {
   const router = useRouter();
+  const pathname = usePathname();
   const [postId, setPostId] = useState(post.id);
   const [title, setTitle] = useState(post.title);
   const [slug, setSlug] = useState(post.slug);
@@ -171,10 +171,15 @@ export function PostEditor({
   const [conflictDrafts, setConflictDrafts] = useState<DraftSnapshot[]>([]);
   const [conflictCopied, setConflictCopied] = useState<number | null>(null);
   const [unsavedCopied, setUnsavedCopied] = useState(false);
-  const [draftPersisted, setDraftPersisted] = useState(false);
+  const [draftPersistedRevision, setDraftPersistedRevision] = useState<number | null>(null);
+  const [draftAttemptedRevision, setDraftAttemptedRevision] = useState<number | null>(null);
   const conflictProtectedRef = useRef(false);
   const conflictSourceKeyRef = useRef<string | null>(null);
   const pendingNewCleanupRef = useRef(false);
+  const draftSaveFailed =
+    dirty &&
+    draftAttemptedRevision === revisionRef.current &&
+    draftPersistedRevision !== revisionRef.current;
 
   const markDirty = useCallback(() => {
     if (navigationLockedRef.current) return;
@@ -304,12 +309,8 @@ export function PostEditor({
   }, [postId, dirty, saveState, persist]);
 
   useEffect(() => {
-    setAdminEditorHistoryIndex();
-  }, []);
-
-  useEffect(() => {
     const handler = (event: BeforeUnloadEvent) => {
-      if (!dirtyRef.current || isAdminNavigationRestoring()) return;
+      if (!dirtyRef.current || consumeAdminLeaveAuthorization()) return;
       event.preventDefault();
       event.returnValue = "";
     };
@@ -319,7 +320,15 @@ export function PostEditor({
 
   useEffect(() => {
     currentUrlRef.current = window.location.href;
-  }, []);
+    // 首次保存会把 /new 切换为真实文章 ID；pathname 变化后必须重新捕获
+    // 当前编辑器的 URL 与 Next 完整 history.state。
+    setAdminLeaveGuard({ dirty, url: currentUrlRef.current, state: window.history.state });
+    return () => {
+      setAdminLeaveGuard(null);
+      // 已确认的导航一旦卸载编辑器，授权立即清除，不残留到后续导航。
+      clearAdminLeaveAuthorization();
+    };
+  }, [dirty, pathname]);
 
   const draftKey = postId ? `synapse-admin-draft:${postId}` : "synapse-admin-draft:new";
   const conflictKey = postId ? `synapse-admin-draft-conflict:${postId}` : "synapse-admin-draft-conflict:new";
@@ -399,6 +408,8 @@ export function PostEditor({
 
   useEffect(() => {
     if (!dirty || navigationLocked || conflictProtectedRef.current) return;
+    const effectRevision = revisionRef.current;
+    setDraftAttemptedRevision(effectRevision);
     try {
       const persisted = writeDraft(
         draftKey,
@@ -413,16 +424,13 @@ export function PostEditor({
           baseUpdatedAt: updatedAt ?? null,
         }),
       );
-      setDraftPersisted(persisted);
+      // 旧 revision 写入成功不能证明当前 revision 已保存。
+      if (persisted) setDraftPersistedRevision(effectRevision);
+      else setDraftPersistedRevision(null);
     } catch {
-      setDraftPersisted(false);
+      setDraftPersistedRevision(null);
     }
   }, [categoryId, content, dirty, draftKey, isPinned, navigationLocked, selectedTagIds, slug, summary, title, updatedAt]);
-
-  useEffect(() => {
-    setAdminLeaveGuard({ dirty, url: currentUrlRef.current, persisted: draftPersisted });
-    return () => setAdminLeaveGuard(null);
-  }, [dirty, draftPersisted]);
 
   useEffect(() => {
     if (!navigationLocked) return;
@@ -449,14 +457,20 @@ export function PostEditor({
       const url = new URL(anchor.href, window.location.href);
       if (url.origin !== window.location.origin) return;
       if (url.pathname === window.location.pathname && url.search === window.location.search) return;
-      if (confirmLeave()) return;
+      if (confirmLeave()) {
+        authorizeAdminLeave();
+        return;
+      }
       event.preventDefault();
       event.stopPropagation();
     };
 
     const handleFormSubmit = (event: SubmitEvent) => {
       if (event.defaultPrevented) return;
-      if (confirmLeave()) return;
+      if (confirmLeave()) {
+        authorizeAdminLeave();
+        return;
+      }
       event.preventDefault();
       event.stopPropagation();
     };
@@ -468,6 +482,10 @@ export function PostEditor({
       document.removeEventListener("submit", handleFormSubmit, true);
     };
   }, [dirty]);
+
+  useEffect(() => {
+    setUnsavedCopied(false);
+  }, [content]);
 
   useEffect(() => {
     if (!fullscreen) return;
@@ -672,6 +690,8 @@ export function PostEditor({
 
   return (
     <div
+      data-testid="post-editor"
+      data-pathname={pathname}
       className={cn(
         "flex flex-col",
         fullscreen
@@ -819,7 +839,7 @@ export function PostEditor({
           已恢复上次未保存的草稿；确认后请保存。
         </div>
       ) : null}
-      {draftPersisted === false && dirty && !navigationLocked ? (
+      {draftSaveFailed && !navigationLocked ? (
         <div role="alert" className="flex flex-wrap items-center gap-2 rounded-lg border border-red-300/80 bg-red-50 px-3 py-2 text-xs text-red-800 dark:border-red-800/60 dark:bg-red-950/30 dark:text-red-200">
           <TriangleAlert className="h-4 w-4 shrink-0" aria-hidden />
           <span className="min-w-0 flex-1">
