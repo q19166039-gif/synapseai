@@ -261,9 +261,26 @@ test("已发布文章修改不会自动写入公开内容，手动更新才发�
     await expect(page.getByTestId("published-autosave-notice")).toBeVisible();
 
     // 直接重放 autosave Server Action，服务端必须独立拒绝，不依赖前端禁用。
-    const fresh = await db.query<{ title: string; content: string; updatedAt: Date }>(
-      'select title, content, updated_at as "updatedAt" from posts where id=$1',
+    const fresh = await db.query<{
+      title: string;
+      content: string;
+      summary: string | null;
+      categoryId: string | null;
+      isPinned: boolean;
+      status: string;
+      updatedAt: Date;
+      tagIds: string[];
+    }>(
+      `select p.title, p.content, p.summary, p.category_id as "categoryId", p.is_pinned as "isPinned",
+              p.status, p.updated_at as "updatedAt",
+              coalesce(array_agg(pt.tag_id::text order by pt.tag_id) filter (where pt.tag_id is not null), '{}') as "tagIds"
+         from posts p left join post_tags pt on pt.post_id = p.id
+        where p.id=$1 group by p.id`,
       [postId],
+    );
+    const snapshot = fresh.rows[0]!;
+    const taxonomy = await db.query<{ categoryId: string | null; tagId: string | null }>(
+      'select (select id from categories order by id limit 1) as "categoryId", (select id from tags order by id limit 1) as "tagId"',
     );
     const response = await page.request.post(editorUrl, {
       headers: {
@@ -280,21 +297,44 @@ test("已发布文章修改不会自动写入公开内容，手动更新才发�
           id: postId,
           title: "越权自动保存标题",
           slug,
+          summary: "越权自动保存摘要",
           content: "越权自动保存正文，不得写入公开记录",
+          categoryId: taxonomy.rows[0]?.categoryId ?? null,
+          tagIds: taxonomy.rows[0]?.tagId ? [taxonomy.rows[0].tagId] : [],
+          isPinned: !snapshot.isPinned,
           operation: "autosave",
-          expectedUpdatedAt: fresh.rows[0]!.updatedAt.toISOString(),
+          expectedUpdatedAt: snapshot.updatedAt.toISOString(),
         },
       ]),
     });
     expect(response.status()).toBe(200);
     expect(await response.text()).toContain("已发布文章不支持自动保存");
-    const afterAction = await db.query<{ title: string; content: string; updatedAt: Date }>(
-      'select title, content, updated_at as "updatedAt" from posts where id=$1',
+    const afterAction = await db.query<{
+      title: string;
+      content: string;
+      summary: string | null;
+      categoryId: string | null;
+      isPinned: boolean;
+      status: string;
+      updatedAt: Date;
+      tagIds: string[];
+    }>(
+      `select p.title, p.content, p.summary, p.category_id as "categoryId", p.is_pinned as "isPinned",
+              p.status, p.updated_at as "updatedAt",
+              coalesce(array_agg(pt.tag_id::text order by pt.tag_id) filter (where pt.tag_id is not null), '{}') as "tagIds"
+         from posts p left join post_tags pt on pt.post_id = p.id
+        where p.id=$1 group by p.id`,
       [postId],
     );
-    expect(afterAction.rows[0]?.content).toBe(originalContent);
-    expect(afterAction.rows[0]?.title).toBe(originalTitle);
-    expect(afterAction.rows[0]?.updatedAt.getTime()).toBe(fresh.rows[0]!.updatedAt.getTime());
+    const after = afterAction.rows[0]!;
+    expect(after.title).toBe(snapshot.title);
+    expect(after.content).toBe(snapshot.content);
+    expect(after.summary).toBe(snapshot.summary);
+    expect(after.categoryId).toBe(snapshot.categoryId);
+    expect(after.isPinned).toBe(snapshot.isPinned);
+    expect(after.status).toBe(snapshot.status);
+    expect(after.updatedAt.getTime()).toBe(snapshot.updatedAt.getTime());
+    expect(after.tagIds).toEqual(snapshot.tagIds);
     const publicAfterAction = await page.request.get(`/posts/${slug}`);
     expect(await publicAfterAction.text()).not.toContain("越权自动保存正文");
 

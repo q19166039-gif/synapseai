@@ -638,7 +638,8 @@ export function PostEditor({
       void persist("save");
     } else if ((event.metaKey || event.ctrlKey) && event.key === "Enter") {
       event.preventDefault();
-      void (status === "PUBLISHED" ? persist("save") : persist("publish"));
+      if (status === "ARCHIVED") void persist("restore");
+      else void (status === "PUBLISHED" ? persist("save") : persist("publish"));
     } else if (event.key === "Tab") {
       event.preventDefault();
       insertSnippet("  ");
@@ -965,7 +966,7 @@ export function PostEditor({
       </div>
 
       <p className="hidden text-[10px] leading-5 text-[color:var(--muted)] md:block">
-        快捷键：{`Ctrl/⌘ + S`} {isPublished ? "更新发布" : "保存"}，{`Ctrl/⌘ + Enter`} 发布；全屏时按 {`Esc`} 退出。
+        快捷键：{`Ctrl/⌘ + S`} {isPublished ? "更新发布" : "保存"}，{`Ctrl/⌘ + Enter`} {isArchived ? "恢复发布" : isPublished ? "更新发布" : "发布"}；全屏时按 {`Esc`} 退出。
         {isPublished ? " 已发布文章的 slug 已锁定，自动保存已关闭。" : ""}
       </p>
       </fieldset>
