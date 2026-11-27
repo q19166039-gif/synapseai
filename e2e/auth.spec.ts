@@ -88,6 +88,8 @@ test("移动端与深色主题布局", async ({ browser }) => {
   await clearRateLimit(ADMIN_EMAIL);
   await login(page, ADMIN_EMAIL, ADMIN_PASSWORD);
   await expect(page).toHaveURL(/\/admin$/);
+  await page.getByText("菜单", { exact: true }).click();
+  await expect(page.getByRole("button", { name: /切换到深色主题/ }).first()).toBeVisible();
   await page.getByRole("button", { name: /切换到深色主题/ }).first().click();
   await expect(page.locator("html")).toHaveClass(/dark/);
   await page.screenshot({ path: "docs/p1-04/screenshots/admin-dashboard-mobile-dark.png", fullPage: true });
