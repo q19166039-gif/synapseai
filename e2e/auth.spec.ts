@@ -74,11 +74,26 @@ test("正确密码登录成功并渲染真实后台", async ({ page }) => {
   await expect(page).toHaveURL(/\/admin$/);
   await expect(page.getByRole("heading", { name: /你好/ })).toBeVisible();
   await expect(page.getByText("安全状态")).toBeVisible();
-  await expect(page.getByText("待开发").first()).toBeVisible();
+  await expect(page.getByText("全部文章").first()).toBeVisible();
+  await expect(page.getByRole("link", { name: /新建文章/ })).toBeVisible();
   const after = (await page.context().cookies()).find((c) => c.name === CSRF_COOKIE)?.value;
   expect(after).toBeTruthy();
   expect(after).not.toBe(before);
   await page.screenshot({ path: "docs/p1-04/screenshots/admin-dashboard-desktop.png", fullPage: true });
+});
+
+test("移动端与深色主题布局", async ({ browser }) => {
+  const ctx = await browser.newContext({ viewport: { width: 390, height: 844 } });
+  const page = await ctx.newPage();
+  await clearRateLimit(ADMIN_EMAIL);
+  await login(page, ADMIN_EMAIL, ADMIN_PASSWORD);
+  await expect(page).toHaveURL(/\/admin$/);
+  await page.getByText("菜单", { exact: true }).click();
+  await expect(page.getByRole("button", { name: /切换到深色主题/ }).first()).toBeVisible();
+  await page.getByRole("button", { name: /切换到深色主题/ }).first().click();
+  await expect(page.locator("html")).toHaveClass(/dark/);
+  await page.screenshot({ path: "docs/p1-04/screenshots/admin-dashboard-mobile-dark.png", fullPage: true });
+  await ctx.close();
 });
 
 test("错误密码与不存在账户返回统一错误", async ({ page }) => {
@@ -102,6 +117,11 @@ test("登录失败 5 次后限流", async ({ page }) => {
 });
 
 test("恶意 next 参数不会跳出站外，且只允许规范化 /admin 子路径", async ({ page }) => {
+  // 应用有 40 次/分钟的进程内全局登录预算。本文件与前序后台用例在 CI 60 秒内
+  // 会累计到上限，并因串行重试放大；等待一个完整窗口后再留出调度余量，避免
+  // 边界秒差让首个登录仍落入上一窗口。
+  test.setTimeout(180_000);
+  await page.waitForTimeout(90_000);
   const cases = [
     "https://evil.example/steal",
     "/admin/../login",
@@ -116,7 +136,7 @@ test("恶意 next 参数不会跳出站外，且只允许规范化 /admin 子路
     await page.getByLabel("邮箱").fill(ADMIN_EMAIL);
     await page.getByLabel("密码").fill(ADMIN_PASSWORD);
     await page.getByRole("button", { name: "登录", exact: true }).click();
-    await expect(page).toHaveURL(/\/admin$/);
+    await expect(page).toHaveURL(/\/admin$/, { timeout: 15_000 });
   }
 });
 
@@ -207,15 +227,4 @@ test("修改密码后其他设备会话失效，当前会话保持", async ({ pa
   await page.goto("/admin");
   await expect(page).toHaveURL(/\/admin$/);
   await other.close();
-});
-
-test("移动端与深色主题布局", async ({ browser }) => {
-  const ctx = await browser.newContext({ viewport: { width: 390, height: 844 } });
-  const page = await ctx.newPage();
-  await login(page, ADMIN_EMAIL, CHANGED_PASSWORD);
-  await expect(page).toHaveURL(/\/admin$/);
-  await page.getByRole("button", { name: /切换到深色主题/ }).first().click();
-  await expect(page.locator("html")).toHaveClass(/dark/);
-  await page.screenshot({ path: "docs/p1-04/screenshots/admin-dashboard-mobile-dark.png", fullPage: true });
-  await ctx.close();
 });
