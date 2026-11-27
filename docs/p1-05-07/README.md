@@ -45,6 +45,7 @@
 | 生产构建 | `corepack pnpm build` | 通过 |
 | 集成测试 | `corepack pnpm test:integration` | 3 文件 / 52 用例通过 |
 | Playwright 全量 | `corepack pnpm exec playwright test` | 22 用例通过（auth 12 + knowledge 6 + smoke 4） |
+| 生产依赖审计 | `corepack pnpm audit --prod` | 0 漏洞；KaTeX 传递依赖统一到 0.19.1，修复 GHSA-238p-pmpm-9mq7 |
 | ARM64 容器 | 见下节 | 通过 |
 
 集成测试使用的隔离库为 `/home/new/tmp/pg-auth`（端口 55432，库名 `synapseai_test`）。该库 `pg_hba.conf` 已改为 `scram-sha-256`，备份为 `pg_hba.conf.bak-p1-05-07`；生产库未触碰。
