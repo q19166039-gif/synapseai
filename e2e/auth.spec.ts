@@ -82,6 +82,18 @@ test("正确密码登录成功并渲染真实后台", async ({ page }) => {
   await page.screenshot({ path: "docs/p1-04/screenshots/admin-dashboard-desktop.png", fullPage: true });
 });
 
+test("移动端与深色主题布局", async ({ browser }) => {
+  const ctx = await browser.newContext({ viewport: { width: 390, height: 844 } });
+  const page = await ctx.newPage();
+  await clearRateLimit(ADMIN_EMAIL);
+  await login(page, ADMIN_EMAIL, ADMIN_PASSWORD);
+  await expect(page).toHaveURL(/\/admin$/);
+  await page.getByRole("button", { name: /切换到深色主题/ }).first().click();
+  await expect(page.locator("html")).toHaveClass(/dark/);
+  await page.screenshot({ path: "docs/p1-04/screenshots/admin-dashboard-mobile-dark.png", fullPage: true });
+  await ctx.close();
+});
+
 test("错误密码与不存在账户返回统一错误", async ({ page }) => {
   await clearRateLimit(ADMIN_EMAIL);
   await login(page, ADMIN_EMAIL, "wrong-password-123");
@@ -208,16 +220,4 @@ test("修改密码后其他设备会话失效，当前会话保持", async ({ pa
   await page.goto("/admin");
   await expect(page).toHaveURL(/\/admin$/);
   await other.close();
-});
-
-test("移动端与深色主题布局", async ({ browser }) => {
-  const ctx = await browser.newContext({ viewport: { width: 390, height: 844 } });
-  const page = await ctx.newPage();
-  await clearRateLimit(ADMIN_EMAIL);
-  await login(page, ADMIN_EMAIL, CHANGED_PASSWORD);
-  await expect(page).toHaveURL(/\/admin$/);
-  await page.getByRole("button", { name: /切换到深色主题/ }).first().click();
-  await expect(page.locator("html")).toHaveClass(/dark/);
-  await page.screenshot({ path: "docs/p1-04/screenshots/admin-dashboard-mobile-dark.png", fullPage: true });
-  await ctx.close();
 });
