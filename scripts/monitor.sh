@@ -13,6 +13,7 @@ APP_READY_URL="${APP_READY_URL:-}"
 DISK_MAX_PERCENT="${DISK_MAX_PERCENT:-85}"
 MEM_MAX_PERCENT="${MEM_MAX_PERCENT:-90}"
 BACKUP_MAX_AGE_HOURS="${BACKUP_MAX_AGE_HOURS:-36}"
+BACKUP_ATTEMPT_MAX_AGE_HOURS="${BACKUP_ATTEMPT_MAX_AGE_HOURS:-2}"
 JOURNAL_MAX_BYTES="${JOURNAL_MAX_BYTES:-1073741824}"
 STATUS="${MONITOR_STATUS_FILE:-$STATE_DIR/monitor-status.json}"
 TMP="$(mktemp -d)"
@@ -91,13 +92,31 @@ fi
 
 # 7. 备份新鲜度与最近失败。
 backup_status="${BACKUP_ROOT:-backups}/status.json"
-python3 - "$backup_status" "$BACKUP_MAX_AGE_HOURS" > "$TMP/backup.txt" <<'PY' || true
+python3 - "$backup_status" "$BACKUP_MAX_AGE_HOURS" "$BACKUP_ATTEMPT_MAX_AGE_HOURS" > "$TMP/backup.txt" <<'PY' || true
 import datetime, json, os, subprocess, sys
-path, max_age = sys.argv[1], float(sys.argv[2])
+path, max_age, attempt_max_age = sys.argv[1], float(sys.argv[2]), float(sys.argv[3])
 try:
     data = json.load(open(path, encoding="utf-8"))
 except Exception as e:
     print(f"1|missing or unreadable: {e}")
+    raise SystemExit(0)
+# 进程被 SIGKILL 或磁盘写满导致 failure 状态无法落盘时，attempt 心跳会残留；
+# 超过 attempt 最大时长仍为 running，视为失败，不能静默通过。
+attempt = data.get("lastAttemptAt")
+if data.get("inProgress"):
+    if not attempt:
+        print("1|backup attempt running without timestamp")
+        raise SystemExit(0)
+    try:
+        started = datetime.datetime.fromisoformat(str(attempt).replace("Z", "+00:00"))
+    except Exception:
+        print(f"1|invalid lastAttemptAt: {attempt}")
+        raise SystemExit(0)
+    attempt_age = (datetime.datetime.now(datetime.timezone.utc) - started).total_seconds() / 3600
+    if attempt_age > attempt_max_age:
+        print(f"1|last attempt still running/stale {attempt_age:.1f}h ago (> {attempt_max_age:.0f}h)")
+    else:
+        print(f"0|backup running, attempt {attempt_age:.1f}h ago")
     raise SystemExit(0)
 last = data.get("lastSuccessAt")
 if not last:

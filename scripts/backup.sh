@@ -52,12 +52,22 @@ state = os.environ["STATUS_STATE"]
 old["lastAttemptAt"] = now
 old["lastAttemptKind"] = os.environ.get("STATUS_KIND", "unknown")
 old["lastAttemptPath"] = os.environ.get("STATUS_PATH", "")
-if state == "success":
+if state == "attempt":
+    old["lastAttemptAt"] = now
+    old["lastAttemptKind"] = os.environ.get("STATUS_KIND", "unknown")
+    old["lastAttemptPath"] = os.environ.get("STATUS_PATH", "")
+    old["lastAttemptStatus"] = "running"
+    old["inProgress"] = True
+elif state == "success":
     old["lastSuccessAt"] = now
     old["lastSuccessPath"] = os.environ.get("STATUS_PATH", "")
+    old["lastAttemptStatus"] = "success"
+    old["inProgress"] = False
     old["lastError"] = None
 else:
     old["lastFailureAt"] = now
+    old["lastAttemptStatus"] = "failure"
+    old["inProgress"] = False
     old["lastError"] = os.environ.get("STATUS_DETAIL") or "unknown failure"
 print(json.dumps(old, indent=2, ensure_ascii=False))
 PY
@@ -118,6 +128,7 @@ while :; do
   [ "$n" -le 99 ] || fail "同一秒内备份目录过多，无法分配唯一目录：$BASE_STAMP"
 done
 
+write_status attempt "" || fail "无法记录备份开始状态"
 TMP="$(mktemp -d "${BACKUP_ROOT}/.tmp-${STAMP}.XXXXXX")" || fail "无法创建备份临时目录"
 chmod 700 "$TMP"
 

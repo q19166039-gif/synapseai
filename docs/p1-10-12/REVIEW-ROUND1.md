@@ -55,13 +55,13 @@
 
 | 审查意见 | 整改 |
 |---|---|
-| 所有失败退出路径记录失败状态 | EXIT trap 统一写 `status.json` 与 `failures/*.log` |
+| 所有失败退出路径记录失败状态 | EXIT trap 统一写 `status.json` 与 `failures/*.log`；备份开始写 `inProgress` 心跳，SIGKILL/磁盘写满导致 failure 无法落盘时监控仍可识别残留尝试 |
 | 区分最近尝试与最近成功 | `lastAttemptAt/Path` 与 `lastSuccessAt/Path` 分离 |
 | 失败不覆盖最后有效备份引用 | 失败只更新 attempt/failure 字段 |
-| 监控能发现失败或有效备份过期 | 检查 `lastSuccessPath` 存在、dump/SHA 完整、`sha256sum -c`、最近失败晚于成功、成功超 36h |
+| 监控能发现失败或有效备份过期 | 检查残留 `inProgress` 超时、`lastSuccessPath` 存在、dump/SHA 完整、`sha256sum -c`、最近失败晚于成功、成功超 36h |
 | 补充失败注入测试 | `BACKUP_FAIL_INJECT` 三阶段 + 写盘失败 |
 
-证据：`/tmp/p110-r03/monitor.log`、`monitor-fail.log`、`monitor-fail2.log`、`/tmp/p110-r02/backup-final-fail.log`。
+证据：`/tmp/p110-r03/monitor.log`、`monitor-fail.log`、`monitor-fail2.log`、`/tmp/p110-r02/backup-heartbeat-{success,fail}.log`、`/tmp/p110-r02/monitor-heartbeat-{fail,stale,stale2}.log`。
 
 ## CSP 正式执行模式真实浏览器兼容性
 

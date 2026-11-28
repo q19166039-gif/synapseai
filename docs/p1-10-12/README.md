@@ -32,7 +32,7 @@
 | CSP enforce 三浏览器矩阵 | **Chromium/Firefox/WebKit 9/9 通过，零违规** | `pnpm test:e2e:csp` |
 | 真实 PostgreSQL 集成测试 | **60/60 通过** | 独立库 `synapseai_integration_test` |
 | 真实备份 + 恢复脚本 | 通过，恢复前后 posts=153、audit_logs=1011 | `backup.sh` / `restore.sh` |
-| 备份并发/失败注入/保留 | 通过：同秒 `-01` 目录、失败不覆盖 `lastSuccess`、轮转只保留有效备份 | `/tmp/p110-r02/*.log` |
+| 备份并发/失败注入/保留 | 通过：同秒 `-01` 目录、失败不覆盖 `lastSuccess`、轮转只保留有效备份、`inProgress` 心跳可识别残留尝试 | `/tmp/p110-r02/*.log` |
 | 恢复安全回归 | 通过：授权/目标/生产声明/单事务失败回滚均验证 | `/tmp/p110-r03/restore-fail-mid.log` |
 | 恢复演练 | 通过，7 表行数与字段哈希一致，唯一约束/外键仍生效 | `db-restore-drill.sh --mode direct` |
 | 监控脚本 | 通过正常/失败/有效备份校验/过期判断 | `/tmp/p110-r03/monitor*.log` |

@@ -33,10 +33,11 @@
 `backups/status.json` 区分：
 
 - `lastAttemptAt` / `lastAttemptKind` / `lastAttemptPath`：最近一次尝试（无论成功失败）
+- `lastAttemptStatus` / `inProgress`：`running` / `success` / `failure`，进程被 SIGKILL 或磁盘写满导致 failure 无法落盘时用于识别残留尝试
 - `lastSuccessAt` / `lastSuccessPath`：最近一次成功
 - `lastFailureAt` / `lastError`：最近一次失败
 
-失败不会覆盖 `lastSuccessAt` / `lastSuccessPath`。失败日志写入 `backups/failures/<stamp>-<pid>.log`。目录 700，文件 600；不打印凭据内容。
+备份开始即写 `running` 心跳；成功/失败会清除。失败不会覆盖 `lastSuccessAt` / `lastSuccessPath`。失败日志写入 `backups/failures/<stamp>-<pid>.log`。目录 700，文件 600；不打印凭据内容。
 
 ### 保留
 
@@ -114,7 +115,7 @@ RESTORE_AUTHORIZED=1 DEPLOY_ENV=test \
 | `public_rss` | 公网 `/rss.xml` 200 且 `<rss version="2.0">` |
 | `disk` | 根盘使用率 < 85% |
 | `memory` | 已用 < 90% |
-| `backup` | `lastSuccessPath` 存在、`db.dump`/`SHA256SUMS` 完整、`sha256sum -c` 通过、最近成功 < 36h 且没有更新的失败 |
+| `backup` | 无残留 `inProgress`（或尝试未超过 `BACKUP_ATTEMPT_MAX_AGE_HOURS`，默认 2h）；`lastSuccessPath` 存在、`db.dump`/`SHA256SUMS` 完整、`sha256sum -c` 通过、最近成功 < 36h 且没有更新的失败 |
 | `docker_log_rotation` | compose 含 `max-size: "10m"`、`max-file: "3"` |
 | `journal_disk` | journal 占用 < 1 GiB；无法解析时跳过不判失败 |
 
@@ -125,6 +126,7 @@ RESTORE_AUTHORIZED=1 DEPLOY_ENV=test \
 - 正常状态：`backup OK last success 0.0h ago`。
 - 注入失败后：`backup FAIL last failure ...`，监控能发现最近备份失败。
 - 删除最后有效备份或破坏 `SHA256SUMS`：监控报路径缺失/校验失败。
+- 残留 `inProgress` 心跳超过 1h（演练把上限调为 1h）：监控报 `last attempt still running/stale`。
 
 注意：本批次部署前生产 `/rss.xml` 仍 404，监控会在部署前报 `public_rss` 失败；这是预期状态，不是监控误报。
 
