@@ -97,10 +97,19 @@
 | Vitest 单元测试 | **99/99 通过**（11 文件） | `/tmp/p110-review-round2-unit.log` |
 | 真实 PostgreSQL 集成测试 | **60/60 通过** | `/tmp/p110-review-round2-integration.log` |
 | shellcheck | 未执行：当前环境未安装，不把未执行项目写成通过 | — |
-| 全量 E2E / CSP 矩阵 | 本轮未重跑：仅改 shell 脚本，未改前端；沿用第一轮 49/49、9/9 证据 | `/tmp/p110-review-e2e3.log`、`/tmp/p110-review-csp-matrix.log` |
+| 全量 E2E / CSP 矩阵 | 本地未重跑；最终代码提交 CI run `46108703266` 的 Playwright E2E 与 CSP enforce 三浏览器矩阵步骤通过 | `https://github.com/q19166039-gif/synapseai/actions/runs/46108703266` |
+| 最终代码提交完整 CI | **12 个执行 job 全部成功**，1 个发布 job skipped（共 13 个） | run `46108703266` |
 
 ## GitHub Actions 与证据边界
 
-- GitHub Actions 计费/额度仍未恢复，本轮**未触发**任何 CI。最终 HEAD 的完整 CI（ARM64、真实 Caddy、部署/回滚/中断恢复、CSP enforce、备份恢复、真实 GitHub artifact）等待计费恢复后只跑一次。
-- R05/R06/R07 证据全部来自本地 shell/容器回归，不等同于真实 GitHub artifact 校验；第一轮 R01 演练仍使用 `DEPLOY_TEST_MODE=1` 和演练 revision。
-- 未合并、未部署、未安装生产 timer；生产仍无 CSP、`/rss.xml` 仍 404。
+推送整改提交后 GitHub Actions 计费/额度已恢复，最终代码提交 `e135ed01fa8c78772d25c7e5f23a99823bb5a5da` 的完整 CI 自动执行并通过：
+
+- Run：[`46108703266`](https://github.com/q19166039-gif/synapseai/actions/runs/46108703266)
+- 12 个执行 job 全部成功、`Publish ARM64 Image` 按工作流条件 skipped（不是失败；共 13 个 job）；覆盖：
+  - ARM64 真实容器构建、迁移、Prisma 业务访问、管理员 CLI、readyz 与 Markdown 安全输出；
+  - 真实 Caddy 容器与 Caddyfile 校验；
+  - 首次/重复部署、dry-run 不改状态、recover、错误镜像拒绝、回滚 dry-run、迁移失败拒绝上线；
+  - 真实 PostgreSQL 认证/集成、备份恢复演练、E2E 全量与 CSP enforce 三浏览器矩阵；
+  - Secret Scan、Dependency Audit、Lint/Typecheck/Unit/Build。
+- R05/R06/R07 的专项证据仍来自本地 shell/容器回归；CI 覆盖了同一代码树上的部署/回滚、备份恢复与 E2E，但 R05–R07 的细粒度状态哈希、A/B 锁竞争、假生产身份拒绝等证据以本报告引用的本地日志为准。
+- 本报告在其后以 docs-only 提交记录 CI 结果，不改变代码树；未合并、未部署、未安装生产 timer；生产仍无 CSP、`/rss.xml` 仍 404。

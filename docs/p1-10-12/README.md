@@ -38,10 +38,11 @@
 | 恢复演练 | 通过，7 表行数与字段哈希一致，唯一约束/外键仍生效 | `db-restore-drill.sh --mode direct` |
 | 监控脚本 | 通过正常/失败/有效备份校验/过期判断 | `/tmp/p110-r03/monitor*.log` |
 | 发布状态事务 | 通过：首次、第二版、同版重复、回滚、失败、dry-run、prepare 中断后 recover | `/tmp/p110-final/*.log` |
-| ARM64 容器 | 未完成 | PR CI `arm64-runtime` 因 GitHub 账户支付/额度失败未启动 |
+| ARM64 容器 | **通过** | 最终代码提交 CI run `46108703266` 的 `ARM64 真实容器验证` job 全步骤成功 |
 | 部署/回滚演练 | **通过** | 本地隔离 compose：两版本部署、重复部署、dry-run、prepare 中断 recover、rollback、失败不改状态 |
 | 从仓库重建环境 | 部分通过 | 用仓库源码构建 app/migrator 镜像并在空库完成部署；基础镜像使用本地加速地址，未覆盖 ARM64 与公网 TLS |
 | 第二轮 R05–R07 专项 | **通过** | dry-run 零重放、备份状态所有权、恢复项目/容器/卷身份与生产备份绑定；详见 [REVIEW-ROUND2.md](./REVIEW-ROUND2.md) |
+| 最终代码提交完整 CI | **12 个执行 job 全部成功**，1 个发布 job skipped（共 13 个） | run `46108703266`：ARM64、Caddy、部署/回滚、备份恢复、E2E/CSP、构建均通过 |
 
 ## 生产影响
 
