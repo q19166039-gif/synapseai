@@ -10,9 +10,17 @@
 ./scripts/backup.sh --weekly   # 每周
 ```
 
-脚本与 `deploy.sh` 共用 `ENV_FILE` / `STATE_DIR` / `COMPOSE_FILE` 覆盖；默认分别为 `.env` / `state` / `compose.prod.yaml`。
+脚本与 `deploy.sh` 共用 `ENV_FILE` / `STATE_DIR` / `COMPOSE_FILE`；默认分别为 `.env` / `state` / `compose.prod.yaml`。
 
-产物目录 `backups/<UTC 时间戳>/`：
+### 并发与提交
+
+- daily / weekly / predeploy 共用 `BACKUP_LOCK`，默认 `backups/.backup.lock`。
+- `flock -w ${BACKUP_LOCK_TIMEOUT:-300}` 等待；锁必须是普通文件、所有者当前 uid、权限 600。
+- 拿到锁后才分配时间戳；同秒冲突追加 `-01` / `-02`，轮转正则接受该后缀。
+- 先写 `backups/.tmp-<stamp>.XXXXXX`，完成 dump、配置归档和 `SHA256SUMS` 自校验后，才 `mv` 为正式 `<stamp>/`。
+- 任何失败 trap 删除临时目录，不创建半成品正式备份；提交后校验失败也会删除该正式目录，避免留下无效备份。
+
+产物：
 
 - `db.dump`：`pg_dump -Fc`，600
 - `db.restore-list.txt`：容器内 `pg_restore -l` 解析结果；正常库要求含 `TABLE DATA`，空库需确认业务表计数为 0
@@ -20,27 +28,51 @@
 - `SHA256SUMS`：自校验
 - 可选 `volumes.tar.gz`
 
-状态：
+### 状态
 
-- `backups/status.json` 记录 `lastAttemptAt/Kind/Path`、`lastSuccessAt/Path`、`lastFailureAt`、`lastError`。
-- 失败写 `backups/failures/<stamp>.log`。
-- 目录 700，文件 600；不打印凭据内容。
+`backups/status.json` 区分：
 
-保留：
+- `lastAttemptAt` / `lastAttemptKind` / `lastAttemptPath`：最近一次尝试（无论成功失败）
+- `lastSuccessAt` / `lastSuccessPath`：最近一次成功
+- `lastFailureAt` / `lastError`：最近一次失败
 
-- 每日保留 7 份时间戳目录。
-- 周日 daily 用硬链接生成 `weekly/<stamp>`，保留 4 份。
-- 清理只匹配 `YYYYMMDDTHHMMSSZ` 目录，不碰 `weekly/`、`drill/`。
+失败不会覆盖 `lastSuccessAt` / `lastSuccessPath`。失败日志写入 `backups/failures/<stamp>-<pid>.log`。目录 700，文件 600；不打印凭据内容。
+
+### 保留
+
+- 每日保留 `BACKUP_KEEP_DAILY`（默认 7）份。
+- 只有包含 `db.dump`、`SHA256SUMS` 且 `sha256sum -c` 通过的目录才参与轮转；未完成/损坏目录跳过。
+- 失败备份不参与轮转，不会挤掉最后有效备份。
+- 周日 daily 用硬链接生成 `weekly/<stamp>`，保留 `BACKUP_KEEP_WEEKLY`（默认 4）份。
+- 清理只匹配 `YYYYMMDDTHHMMSSZ(-NN)` 目录，不碰 `weekly/`、`drill/`。
+
+### 故障注入
+
+```bash
+BACKUP_FAIL_INJECT=dump|config|before-commit ./scripts/backup.sh --daily
+```
+
+分别模拟 dump 后、配置归档后、提交前失败，用于验证失败状态、临时目录清理和保留策略。
 
 ## 恢复
 
-`scripts/restore.sh <dir> --yes-confirm`：
+```bash
+RESTORE_AUTHORIZED=1 DEPLOY_ENV=test \
+  ./scripts/restore.sh <backup-dir> --yes-confirm \
+  --target <实际 POSTGRES_DB> --target-class isolated
+```
 
-1. 校验 `SHA256SUMS` 中的 `db.dump`。
-2. 读取 compose 的 `POSTGRES_DB`（支持 `ENV_FILE` / `STATE_DIR` / `COMPOSE_FILE` 覆盖）。
-3. 库名不含 `test`/`drill` 时，必须显式 `RESTORE_ALLOW_PRODUCTION=1`。
-4. 仍要求 `--yes-confirm`。
-5. `pg_restore --clean --if-exists`。
+门禁：
+
+1. `RESTORE_AUTHORIZED=1` + `--yes-confirm` + 显式 `--target`。
+2. 读取 compose 容器实际 `POSTGRES_DB`，必须与 `--target` 完全一致。
+3. 不以库名中的 `test` / `drill` 判断隔离；必须显式 `--target-class isolated|production`，默认 `production`。
+4. `DEPLOY_ENV=production` 时禁止声明 `isolated`；本地演练必须显式 `DEPLOY_ENV=test`。
+5. production 额外要求 `RESTORE_ALLOW_PRODUCTION=1` 和已校验的 `RESTORE_PRE_BACKUP`。
+6. `pg_restore --single-transaction --exit-on-error --clean --if-exists`；任何 SQL 失败整体回滚。
+7. 恢复前校验备份 `SHA256SUMS` 全部文件。
+
+`pg_restore --clean` 会删除目标库对象，必须确认目标身份后再执行。生产环境不在本批次执行任何破坏性恢复测试。
 
 ## 恢复演练
 
@@ -58,6 +90,17 @@
 - users=8、sessions=1、posts=153、categories=7、tags=8、post_tags=37、audit_logs=1011，全部一致。
 - 唯一约束和外键保护均生效。
 
+## 恢复安全回归（2026-11-28）
+
+独立容器 `p110-r03-postgres-1`，目标库 `synapseai_restore_test`，样本 posts=2、audit_logs=1：
+
+- 无 `RESTORE_AUTHORIZED=1`：拒绝。
+- `--target` 与实际 `POSTGRES_DB` 不一致：拒绝。
+- 默认 `production` / 未提供生产授权与恢复前备份：拒绝。
+- `DEPLOY_ENV=production` 声明 `isolated`：拒绝。
+- `DEPLOY_ENV=test` + `isolated`：正常恢复。
+- 制造目标视图依赖冲突后恢复失败：`posts=2`、`audit_logs=1`、视图仍存在，证明单事务未留下部分恢复状态。
+
 ## 轻量监控
 
 `scripts/monitor.sh` 不引入 Prometheus，只依赖 docker/systemd/curl/df/proc：
@@ -71,11 +114,17 @@
 | `public_rss` | 公网 `/rss.xml` 200 且 `<rss version="2.0">` |
 | `disk` | 根盘使用率 < 85% |
 | `memory` | 已用 < 90% |
-| `backup` | `status.json` 最近成功 < 36h 且没有更新的失败 |
+| `backup` | `lastSuccessPath` 存在、`db.dump`/`SHA256SUMS` 完整、`sha256sum -c` 通过、最近成功 < 36h 且没有更新的失败 |
 | `docker_log_rotation` | compose 含 `max-size: "10m"`、`max-file: "3"` |
 | `journal_disk` | journal 占用 < 1 GiB；无法解析时跳过不判失败 |
 
-结果写 `state/monitor-status.json`，任一失败 exit 1。日志只输出摘要，不打印连接串。
+结果写 `${MONITOR_STATUS_FILE:-state/monitor-status.json}`，任一失败 exit 1。日志只输出摘要，不打印连接串。
+
+本地回归：
+
+- 正常状态：`backup OK last success 0.0h ago`。
+- 注入失败后：`backup FAIL last failure ...`，监控能发现最近备份失败。
+- 删除最后有效备份或破坏 `SHA256SUMS`：监控报路径缺失/校验失败。
 
 注意：本批次部署前生产 `/rss.xml` 仍 404，监控会在部署前报 `public_rss` 失败；这是预期状态，不是监控误报。
 
@@ -99,3 +148,4 @@
 - 外部告警/通知未配置，未提交凭据。
 - 监控未在真实生产安装；部署前 `public_rss` 会失败。
 - 备份 timer 未在服务器实际运行。
+- 本批次未在生产数据库执行破坏性恢复测试。

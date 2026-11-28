@@ -8,6 +8,7 @@
 |---|---|
 | [CONFIGURATION.md](./CONFIGURATION.md) | 仓库/生产配置边界、健康路径、漂移检查 |
 | [RELEASE-AUDIT.md](./RELEASE-AUDIT.md) | 发布清单、CI run/artifact 校验、部署锁、release 状态 |
+| [REVIEW-ROUND1.md](./REVIEW-ROUND1.md) | 第一轮独立审查 R01–R04/CSP 整改与证据索引 |
 | [SECURITY-CSP.md](./SECURITY-CSP.md) | CSP nonce 策略、Report-Only/enforce 验证、剩余风险 |
 | [RSS-PUBLIC.md](./RSS-PUBLIC.md) | RSS 与公开站点可见性规则 |
 | [BACKUP-MONITORING.md](./BACKUP-MONITORING.md) | 备份保留、恢复保护、恢复演练、监控项与定时器 |
@@ -23,20 +24,22 @@
 |---|---|---|
 | `pnpm lint` | 通过 | ESLint 无输出 |
 | `pnpm typecheck` | 通过 | `tsc --noEmit` 退出 0 |
-| 单元测试 | **98/98 通过**，11 个文件 | Vitest |
+| 单元测试 | **99/99 通过**，11 个文件 | Vitest |
 | 生产构建 | 通过，路由含 `/rss.xml`、`/icon.svg` | `pnpm build` |
 | 真实 Caddy 容器 HTTP | 通过 | `scripts/caddy-runtime-test.sh` |
 | Playwright E2E（enforce CSP） | **49/49 通过** | `e2e/` 全量，1.1 分钟 |
 | CSP Report-Only 浏览器验证 | 3/3 通过，零 `securitypolicyviolation` | `EXPECT_CSP_MODE=report-only` |
-| CSP enforce 浏览器验证 | 3/3 通过，零违规 | 同上，enforce |
+| CSP enforce 三浏览器矩阵 | **Chromium/Firefox/WebKit 9/9 通过，零违规** | `pnpm test:e2e:csp` |
 | 真实 PostgreSQL 集成测试 | **60/60 通过** | 独立库 `synapseai_integration_test` |
 | 真实备份 + 恢复脚本 | 通过，恢复前后 posts=153、audit_logs=1011 | `backup.sh` / `restore.sh` |
+| 备份并发/失败注入/保留 | 通过：同秒 `-01` 目录、失败不覆盖 `lastSuccess`、轮转只保留有效备份 | `/tmp/p110-r02/*.log` |
+| 恢复安全回归 | 通过：授权/目标/生产声明/单事务失败回滚均验证 | `/tmp/p110-r03/restore-fail-mid.log` |
 | 恢复演练 | 通过，7 表行数与字段哈希一致，唯一约束/外键仍生效 | `db-restore-drill.sh --mode direct` |
-| 监控脚本 | 8/10 通过；`cloudflared` 与 `journal_disk` 为本地环境预期失败 | `monitor.sh` 本地 3100 |
-| 生产库保护 | 拒绝恢复，退出 1 | `restore.sh` 对非 test/drill 库名拦截 |
+| 监控脚本 | 通过正常/失败/有效备份校验/过期判断 | `/tmp/p110-r03/monitor*.log` |
+| 发布状态事务 | 通过：首次、第二版、同版重复、回滚、失败、dry-run、prepare 中断后 recover | `/tmp/p110-final/*.log` |
 | ARM64 容器 | 未完成 | PR CI `arm64-runtime` 因 GitHub 账户支付/额度失败未启动 |
-| 部署/回滚演练 | **通过** | 本地隔离 compose：空库首次部署、重复部署、dry-run、recover、rollback、锁权限收紧 |
-| 从仓库重建环境 | 部分通过 | 用仓库源码构建 app/migrator 镜像并在空库完成首次部署；基础镜像使用加速地址，未覆盖 ARM64 与公网 TLS |
+| 部署/回滚演练 | **通过** | 本地隔离 compose：两版本部署、重复部署、dry-run、prepare 中断 recover、rollback、失败不改状态 |
+| 从仓库重建环境 | 部分通过 | 用仓库源码构建 app/migrator 镜像并在空库完成部署；基础镜像使用本地加速地址，未覆盖 ARM64 与公网 TLS |
 
 ## 生产影响
 

@@ -61,6 +61,7 @@ done
 assert_test_mode_allowed
 require_cmd docker curl python3 flock
 acquire_lock
+guard_pending_release_transaction "$([ "$DRY_RUN" -eq 1 ] && echo dry-run || echo repair)"
 
 # --- 0. 引用形态校验（R10：应用 / 迁移分别校验，禁止混用）---
 APP_KIND="$(parse_app_image_ref "$IMAGE_REF")"
@@ -192,7 +193,7 @@ if [ "$SKIP_BACKUP" -eq 1 ]; then
   warn "已跳过迁移前备份（非生产环境，--skip-backup）"
 else
   log "执行迁移前备份"
-  ./scripts/backup.sh
+  env COMPOSE_FILE="$COMPOSE_FILE" ENV_FILE="$ENV_FILE" STATE_DIR="$STATE_DIR" ./scripts/backup.sh
 fi
 
 # --- 6. 迁移（与应用启动分离）---
@@ -227,18 +228,11 @@ log "readyz 通过（数据库真实查询 + 业务表就绪）"
 RUNNING_ID="$(verify_running_image "$IMAGE_REF")"
 log "运行镜像 ID 校验通过: $RUNNING_ID"
 
-# --- 9. 验收通过后才更新正式版本记录（R19）---
-persist_images "$APP_IMAGE" "$APP_IMAGE_DIGEST" "$MIGRATE_IMAGE" "$MIGRATE_IMAGE_DIGEST"
-MANIFEST_PATH=""
-MANIFEST_SHA=""
-if [ -n "$MANIFEST" ]; then
-  MANIFEST_PATH="$(publish_release_manifest "$MANIFEST" "$DEPLOY_COMMIT")" || die "保存当前发布清单失败"
-  MANIFEST_SHA="$(sha256sum "$MANIFEST_PATH" | awk '{print $1}')"
-  log "当前发布清单已原子更新: $MANIFEST_PATH"
-fi
-write_release "$APP_IMAGE" "$APP_IMAGE_DIGEST" "$DEPLOY_COMMIT" "$CI_URL" "$MIGRATE_IMAGE" "$MIGRATE_IMAGE_DIGEST" "$MANIFEST_PATH" "$MANIFEST_SHA"
-MIGRATION_STATE="applied"
-set_state SUCCESS "completed" "部署成功"
+# --- 9. 验收通过后才更新正式版本记录（R19/R01）---
+# 先写完整状态事务意图，再逐个更新 images.env / manifest / release.json / deploy-state.json；
+# 任一步中断时意图保留，recover.sh 可幂等重放，不允许把单文件 rename 当作整体原子。
+TXN="$(begin_release_transaction "deploy" "$APP_IMAGE" "$APP_IMAGE_DIGEST" "$MIGRATE_IMAGE" "$MIGRATE_IMAGE_DIGEST" "$DEPLOY_COMMIT" "$CI_URL" "$MANIFEST" "SUCCESS" "completed" "部署成功")"   || die "写发布状态事务意图失败"
+apply_release_transaction "$TXN"
 log "部署完成"
 log "  app      : $APP_IMAGE"
 log "  app digest: $APP_IMAGE_DIGEST"

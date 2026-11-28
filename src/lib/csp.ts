@@ -9,7 +9,10 @@ export function cspHeaderName(mode: CspMode): string {
  * style-src 保留 unsafe-inline 是因为 React 分栏与 Mermaid SVG 会写内联样式，
  * 但脚本侧仍由 nonce + strict-dynamic 约束，不能借此放行任意内联脚本。
  */
-export function buildContentSecurityPolicy(nonce: string, options: { dev?: boolean } = {}): string {
+export function buildContentSecurityPolicy(
+  nonce: string,
+  options: { dev?: boolean; https?: boolean } = {},
+): string {
   const scriptSources = ["'self'", `'nonce-${nonce}'`, "'strict-dynamic'"];
   const connectSources = ["'self'"];
   if (options.dev) {
@@ -18,7 +21,7 @@ export function buildContentSecurityPolicy(nonce: string, options: { dev?: boole
     connectSources.push("ws:", "wss:");
   }
 
-  return [
+  const directives = [
     "default-src 'self'",
     "base-uri 'self'",
     "object-src 'none'",
@@ -32,8 +35,11 @@ export function buildContentSecurityPolicy(nonce: string, options: { dev?: boole
     "media-src 'self'",
     "worker-src 'self' blob:",
     "manifest-src 'self'",
-    "upgrade-insecure-requests",
-  ].join("; ");
+  ];
+  // 仅 HTTPS 站点启用升级；本地 HTTP 的 WebKit 会把 _next 静态资源升级成 https 而全部失败，
+  // 这是真实浏览器差异，不能用 Report-Only 或 Chromium 单浏览器结果掩盖。
+  if (options.https !== false) directives.push("upgrade-insecure-requests");
+  return directives.join("; ");
 }
 
 export function resolveCspMode(value: string | undefined): CspMode {

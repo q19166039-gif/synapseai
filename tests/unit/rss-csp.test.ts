@@ -49,6 +49,12 @@ describe("CSP 策略", () => {
     expect(policy).toContain("form-action 'self'");
   });
 
+  it("HTTP 本地/演练不发送 upgrade-insecure-requests，避免 WebKit 升级静态资源失败", () => {
+    const policy = buildContentSecurityPolicy("http-nonce", { https: false });
+    expect(policy).not.toContain("upgrade-insecure-requests");
+    expect(buildContentSecurityPolicy("https-nonce")).toContain("upgrade-insecure-requests");
+  });
+
   it("开发策略仅额外放行 eval 与 HMR WebSocket", () => {
     const policy = buildContentSecurityPolicy("dev-nonce", { dev: true });
     expect(policy).toContain("'unsafe-eval'");

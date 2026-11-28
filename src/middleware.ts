@@ -25,7 +25,11 @@ export function middleware(request: NextRequest) {
   if (!valid) request.cookies.set(cookieName, token);
 
   const nonce = btoa(crypto.randomUUID());
-  const policy = buildContentSecurityPolicy(nonce, { dev: process.env.NODE_ENV !== "production" });
+  const appOrigin = process.env.APP_ORIGIN ?? "";
+  const policy = buildContentSecurityPolicy(nonce, {
+    dev: process.env.NODE_ENV !== "production",
+    https: appOrigin ? appOrigin.startsWith("https://") : request.nextUrl.protocol === "https:",
+  });
   const mode = resolveCspMode(process.env.CSP_MODE);
 
   // Next.js 从请求头读取 nonce 并注入到自身脚本；浏览器只会看到响应头。

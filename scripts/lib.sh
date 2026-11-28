@@ -554,16 +554,21 @@ images_env_value() { # $1=key
 }
 
 # 原子写入发布状态（保留 current 与 previous，均记录引用与 digest）
-write_release() { # $1=app ref $2=app digest $3=commit $4=ci_url $5=migrate ref $6=migrate digest [$7=manifest path $8=manifest sha256]
-  local image="$1" digest="$2" commit="$3" ci_url="$4" mig_ref="${5:-}" mig_digest="${6:-}" manifest_path="${7:-}" manifest_sha="${8:-}" prev_json tmp
+write_release() { # $1=app ref $2=app digest $3=commit $4=ci_url $5=migrate ref $6=migrate digest [$7=manifest path $8=manifest sha256 $9=operation $10=previous JSON override]
+  local image="$1" digest="$2" commit="$3" ci_url="$4" mig_ref="${5:-}" mig_digest="${6:-}" manifest_path="${7:-}" manifest_sha="${8:-}" operation="${9:-deploy}" prev_override="${10:-}" prev_json tmp
   mkdir -p "$STATE_DIR"
   chmod 700 "$STATE_DIR" 2>/dev/null || true
   prev_json="$(read_release)"
   tmp="$(mktemp "$STATE_DIR/release.XXXXXX")"
-  PREV_JSON="$prev_json" MANIFEST_DIR="$MANIFEST_DIR" STATE_DIR="$STATE_DIR" python3 - "$image" "$digest" "$commit" "$ci_url" "$mig_ref" "$mig_digest" "$manifest_path" "$manifest_sha" > "$tmp" <<'PY'
+  PREV_JSON="$prev_json" PREV_OVERRIDE="$prev_override" MANIFEST_DIR="$MANIFEST_DIR" STATE_DIR="$STATE_DIR" python3 - "$image" "$digest" "$commit" "$ci_url" "$mig_ref" "$mig_digest" "$manifest_path" "$manifest_sha" "$operation" > "$tmp" <<'PY'
 import datetime, hashlib, json, os, sys
-image, digest, commit, ci_url, mig_ref, mig_digest, manifest_path, manifest_sha = sys.argv[1:9]
+image, digest, commit, ci_url, mig_ref, mig_digest, manifest_path, manifest_sha, operation = sys.argv[1:10]
 prev = json.loads(os.environ.get("PREV_JSON") or "{}")
+override = os.environ.get("PREV_OVERRIDE") or ""
+if override:
+    prev = json.loads(override)
+    if not isinstance(prev, dict):
+        raise SystemExit("previous override 必须是对象")
 current_old = prev.get("current")
 current = {
     "image": image,
@@ -572,6 +577,7 @@ current = {
     "ciRunUrl": ci_url,
     "migrateImage": mig_ref,
     "migrateDigest": mig_digest,
+    "operation": operation,
     "deployedAt": datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
 }
 if manifest_path:
@@ -641,4 +647,308 @@ wait_service_healthy() { # $1=service $2=timeout
     sleep 2
   done
   die "服务 $svc 在 ${timeout}s 内未就绪"
+}
+
+# --- R01 发布状态事务：单文件原子 rename 不等于整体事务原子 ---
+# 先写 state-commit.json 意图（含全部目标文件内容），再逐个写正式文件；任一步中断后，
+# recover.sh / 下一次部署可依据该意图幂等重放。成功后删除意图。
+STATE_TXN_FILE="${STATE_TXN_FILE:-$STATE_DIR/state-commit.json}"
+
+begin_release_transaction() { # $1=operation $2=app ref $3=app digest $4=migrate ref $5=migrate digest $6=commit $7=ci url $8=manifest source $9=status $10=stage $11=detail
+  local operation="$1" app_ref="$2" app_digest="$3" mig_ref="$4" mig_digest="$5" commit="$6" ci_url="$7" manifest_source="${8:-}" status="$9" stage="${10:-completed}" detail="${11:-}"
+  local previous_json tmp
+  previous_json="$(read_release)"
+  mkdir -p "$STATE_DIR"
+  chmod 700 "$STATE_DIR" 2>/dev/null || true
+  tmp="$(mktemp "$STATE_DIR/.txn.XXXXXX")"
+  TXN_OPERATION="$operation" TXN_APP_REF="$app_ref" TXN_APP_DIGEST="$app_digest" \
+  TXN_MIG_REF="$mig_ref" TXN_MIG_DIGEST="$mig_digest" TXN_COMMIT="$commit" TXN_CI_URL="$ci_url" \
+  TXN_MANIFEST_SOURCE="$manifest_source" TXN_STATUS="$status" TXN_STAGE="$stage" TXN_DETAIL="$detail" \
+  TXN_PREVIOUS_JSON="$previous_json" TXN_MANIFEST_DIR="$MANIFEST_DIR" \
+  TXN_CURRENT_MANIFEST="$CURRENT_MANIFEST_FILE" TXN_LEGACY_MANIFEST="$LEGACY_MANIFEST_FILE" \
+  TXN_IMAGES_ENV="$IMAGES_ENV_FILE" TXN_RELEASE_FILE="$RELEASE_FILE" TXN_DEPLOY_ENV="$DEPLOY_ENV" \
+  python3 > "$tmp" <<'PY'
+import datetime, hashlib, json, os, sys
+
+def env(name, default=""):
+    return os.environ.get(name, default)
+
+operation = env("TXN_OPERATION")
+app_ref = env("TXN_APP_REF")
+app_digest = env("TXN_APP_DIGEST")
+mig_ref = env("TXN_MIG_REF")
+mig_digest = env("TXN_MIG_DIGEST")
+commit = env("TXN_COMMIT")
+ci_url = env("TXN_CI_URL")
+manifest_source = env("TXN_MANIFEST_SOURCE")
+status = env("TXN_STATUS")
+stage = env("TXN_STAGE")
+detail = env("TXN_DETAIL")
+previous = json.loads(env("TXN_PREVIOUS_JSON") or "{}")
+if not isinstance(previous, dict):
+    raise SystemExit("release.json 根节点必须是对象")
+current_old = previous.get("current")
+prior = current_old if current_old else previous.get("previous")
+
+manifest_text = ""
+manifest_obj = None
+manifest_path = ""
+manifest_sha = ""
+if manifest_source:
+    with open(manifest_source, "r", encoding="utf-8") as fh:
+        manifest_obj = json.load(fh)
+    manifest_text = json.dumps(manifest_obj, indent=2, ensure_ascii=False, sort_keys=True) + "\n"
+    manifest_path = os.path.abspath(os.path.join(env("TXN_MANIFEST_DIR"), f"release-manifest-{commit}.json"))
+    manifest_sha = hashlib.sha256(manifest_text.encode()).hexdigest()
+
+now = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+current = {
+    "image": app_ref,
+    "digest": app_digest,
+    "commit": commit,
+    "ciRunUrl": ci_url,
+    "migrateImage": mig_ref,
+    "migrateDigest": mig_digest,
+    "operation": operation,
+    "deployedAt": now,
+}
+if manifest_path:
+    current["manifestPath"] = manifest_path
+    current["manifestSha256"] = manifest_sha
+release = {"current": current, "previous": prior if isinstance(prior, dict) and prior else None}
+txn = {
+    "version": 1,
+    "createdAt": now,
+    "operation": operation,
+    "target": {
+        "app": {"ref": app_ref, "digest": app_digest},
+        "migrate": {"ref": mig_ref, "digest": mig_digest},
+        "commit": commit,
+        "ciRunUrl": ci_url,
+    },
+    "manifest": {
+        "source": os.path.abspath(manifest_source) if manifest_source else "",
+        "path": manifest_path,
+        "sha256": manifest_sha,
+        "text": manifest_text,
+        "writeLegacy": env("TXN_DEPLOY_ENV") == "production" or os.path.isfile(os.path.join(os.getcwd(), env("TXN_LEGACY_MANIFEST"))),
+    } if manifest_path else None,
+    "currentManifestFile": os.path.abspath(env("TXN_CURRENT_MANIFEST")),
+    "legacyManifestFile": os.path.abspath(env("TXN_LEGACY_MANIFEST")),
+    "imagesEnv": {
+        "APP_IMAGE": app_ref,
+        "APP_IMAGE_DIGEST": app_digest,
+        "MIGRATE_IMAGE": mig_ref,
+        "MIGRATE_IMAGE_DIGEST": mig_digest,
+    },
+    "release": release,
+    "state": {"status": status, "stage": stage, "detail": detail, "migration": "applied"},
+}
+print(json.dumps(txn, indent=2, ensure_ascii=False))
+PY
+  chmod 600 "$tmp"
+  mv "$tmp" "$STATE_TXN_FILE"
+  printf '%s' "$STATE_TXN_FILE"
+}
+
+apply_release_transaction() { # $1=txn path [--prepare-only|--complete]
+  local txn="$1" mode="${2:-complete}" tmp
+  mode="${mode#--}"
+  [ -r "$txn" ] || die "状态事务不可读：$txn"
+  TXN_PATH="$txn" python3 - <<'PY'
+import json, os
+p = os.environ["TXN_PATH"]
+data = json.load(open(p, encoding="utf-8"))
+if data.get("version") != 1:
+    raise SystemExit("状态事务版本不受支持")
+target = data["target"]
+for key in ("app", "migrate"):
+    if not target[key].get("ref") or not target[key].get("digest"):
+        raise SystemExit(f"状态事务缺少 target.{key}")
+if len(target.get("commit", "")) != 40:
+    raise SystemExit("状态事务 commit 非法")
+rel = data["release"]["current"]
+if rel["digest"] != target["app"]["digest"] or rel["migrateDigest"] != target["migrate"]["digest"]:
+    raise SystemExit("状态事务 release 与 target digest 不一致")
+imgs = data["imagesEnv"]
+if imgs["APP_IMAGE_DIGEST"] != target["app"]["digest"] or imgs["MIGRATE_IMAGE_DIGEST"] != target["migrate"]["digest"]:
+    raise SystemExit("状态事务 imagesEnv 与 target digest 不一致")
+manifest = data.get("manifest")
+if manifest:
+    sha = __import__("hashlib").sha256(manifest["text"].encode()).hexdigest()
+    if sha != manifest["sha256"]:
+        raise SystemExit("状态事务 manifest 内容哈希不一致")
+    if rel.get("manifestSha256") != manifest["sha256"]:
+        raise SystemExit("状态事务 release.manifestSha256 不一致")
+PY
+
+  # 正式文件逐个原子写入；整体不是内核级事务，但意图文件会在全部完成前保留。
+  TXN_PATH="$txn" TXN_IMAGES_ENV="$IMAGES_ENV_FILE" TXN_RELEASE_FILE="$RELEASE_FILE" python3 - <<'PY'
+import json, os
+data = json.load(open(os.environ["TXN_PATH"], encoding="utf-8"))
+manifest = data.get("manifest")
+if manifest:
+    path = manifest["path"]
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    text = manifest["text"]
+    for dest in (path, data["currentManifestFile"]):
+        os.makedirs(os.path.dirname(dest), exist_ok=True)
+        tmp = dest + ".txn"
+        with open(tmp, "w", encoding="utf-8") as fh:
+            fh.write(text)
+        os.chmod(tmp, 0o600)
+        os.replace(tmp, dest)
+    if manifest.get("writeLegacy"):
+        dest = data["legacyManifestFile"]
+        os.makedirs(os.path.dirname(dest) or ".", exist_ok=True)
+        tmp = dest + ".txn"
+        with open(tmp, "w", encoding="utf-8") as fh:
+            fh.write(text)
+        os.chmod(tmp, 0o600)
+        os.replace(tmp, dest)
+imgs = data["imagesEnv"]
+# images env 路径由 bash 环境传入，避免事务里保存绝对路径导致迁移演练不可移植
+imgs_path = os.environ["TXN_IMAGES_ENV"]
+os.makedirs(os.path.dirname(imgs_path), exist_ok=True)
+tmp = imgs_path + ".txn"
+with open(tmp, "w", encoding="utf-8") as fh:
+    for key in ("APP_IMAGE", "APP_IMAGE_DIGEST", "MIGRATE_IMAGE", "MIGRATE_IMAGE_DIGEST"):
+        fh.write(f"{key}={imgs[key]}\n")
+os.chmod(tmp, 0o600)
+os.replace(tmp, imgs_path)
+rel_path = os.environ["TXN_RELEASE_FILE"]
+os.makedirs(os.path.dirname(rel_path), exist_ok=True)
+tmp = rel_path + ".txn"
+with open(tmp, "w", encoding="utf-8") as fh:
+    json.dump(data["release"], fh, indent=2, ensure_ascii=False)
+    fh.write("\n")
+os.chmod(tmp, 0o600)
+os.replace(tmp, rel_path)
+PY
+
+  [ "$mode" = "prepare-only" ] && return 0
+
+  # 状态文件最后写；写之前确认运行镜像确为目标，避免把失败启动记成 SUCCESS。
+  eval "$(TXN_PATH="$txn" python3 - <<'PY'
+import json, os, shlex
+d = json.load(open(os.environ["TXN_PATH"], encoding="utf-8"))
+t = d["target"]
+for name, value in {
+    "APP_IMAGE": t["app"]["ref"],
+    "APP_IMAGE_DIGEST": t["app"]["digest"],
+    "MIGRATE_IMAGE": t["migrate"]["ref"],
+    "MIGRATE_IMAGE_DIGEST": t["migrate"]["digest"],
+    "DEPLOY_COMMIT": t["commit"],
+    "TXN_OPERATION": d["operation"],
+    "TXN_STATUS": d["state"]["status"],
+    "TXN_STAGE": d["state"]["stage"],
+    "TXN_DETAIL": d["state"]["detail"],
+}.items():
+    print(f"{name}={shlex.quote(str(value))}")
+PY
+)"
+  export APP_IMAGE APP_IMAGE_DIGEST MIGRATE_IMAGE MIGRATE_IMAGE_DIGEST DEPLOY_COMMIT
+  MIGRATION_STATE="applied"
+  if [ "$TXN_STATUS" = "SUCCESS" ]; then
+    local running_id
+    running_id="$(running_app_image_id || true)"
+    [ -n "$running_id" ] && [ "$running_id" = "$APP_IMAGE_DIGEST" ] \
+      || die "状态提交目标与运行镜像不一致（running=${running_id:-none}, target=$APP_IMAGE_DIGEST）；请先运行 ./scripts/recover.sh"
+  fi
+  set_state "$TXN_STATUS" "$TXN_STAGE" "$TXN_DETAIL"
+  verify_state_consistency || die "发布状态文件一致性校验失败"
+  rm -f "$txn"
+  log "发布状态事务已提交：$TXN_OPERATION $DEPLOY_COMMIT"
+}
+
+complete_release_transaction() { # $1=txn path
+  apply_release_transaction "$1" --complete
+}
+
+recover_pending_release_transaction() { # [prepare|complete]
+  local mode="${1:-prepare}"
+  [ -f "$STATE_TXN_FILE" ] || return 0
+  log "检测到未完成发布状态事务：$STATE_TXN_FILE（mode=$mode）"
+  if [ "$mode" = "complete" ]; then
+    apply_release_transaction "$STATE_TXN_FILE" --complete
+  else
+    apply_release_transaction "$STATE_TXN_FILE" --prepare-only
+  fi
+}
+
+# 部署/回滚入口的前置门禁：正式状态写入中断时，不允许在没有完成旧事务的情况下开始新操作。
+# dry-run 一律拒绝；非 dry-run 仅在运行镜像已确为目标时自动补完，否则交给 recover.sh。
+guard_pending_release_transaction() { # $1=dry-run|repair
+  [ -f "$STATE_TXN_FILE" ] || return 0
+  if [ "${1:-repair}" = "dry-run" ]; then
+    die "存在未完成发布状态事务（$STATE_TXN_FILE）：dry-run 不修改状态，请先运行 ./scripts/recover.sh"
+  fi
+  log "发现未完成发布状态事务，先尝试幂等补完；运行镜像不匹配时请运行 ./scripts/recover.sh"
+  recover_pending_release_transaction complete \
+    || die "未完成发布状态事务无法自动补完，请先运行 ./scripts/recover.sh"
+}
+
+verify_state_consistency() {
+  RELEASE_JSON="$(read_release)" IMAGES_ENV_FILE="$IMAGES_ENV_FILE" STATE_FILE="$STATE_FILE" \
+    python3 - <<'PY'
+import hashlib, json, os, sys
+release = json.loads(os.environ["RELEASE_JSON"] or "{}")
+cur = release.get("current") or {}
+state = json.load(open(os.environ["STATE_FILE"], encoding="utf-8"))
+imgs = {}
+with open(os.environ["IMAGES_ENV_FILE"], encoding="utf-8") as fh:
+    for line in fh:
+        if "=" in line:
+            k, v = line.rstrip("\n").split("=", 1)
+            imgs[k] = v
+errors = []
+if not cur:
+    errors.append("release.current 缺失")
+if cur.get("image") != imgs.get("APP_IMAGE"):
+    errors.append("release.current image != images.env APP_IMAGE")
+if cur.get("digest") != imgs.get("APP_IMAGE_DIGEST"):
+    errors.append("release.current digest != images.env APP_IMAGE_DIGEST")
+if cur.get("migrateImage") != imgs.get("MIGRATE_IMAGE"):
+    errors.append("release.current migrateImage != images.env MIGRATE_IMAGE")
+if cur.get("migrateDigest") != imgs.get("MIGRATE_IMAGE_DIGEST"):
+    errors.append("release.current migrateDigest != images.env MIGRATE_IMAGE_DIGEST")
+target = state.get("target", {})
+if target.get("app", {}).get("ref") != cur.get("image"):
+    errors.append("deploy-state target.app.ref != release.current image")
+if target.get("app", {}).get("digest") != cur.get("digest"):
+    errors.append("deploy-state target.app.digest != release.current digest")
+if target.get("migrate", {}).get("ref") != cur.get("migrateImage"):
+    errors.append("deploy-state target.migrate.ref != release.current migrateImage")
+if target.get("migrate", {}).get("digest") != cur.get("migrateDigest"):
+    errors.append("deploy-state target.migrate.digest != release.current migrateDigest")
+if target.get("commit") != cur.get("commit"):
+    errors.append("deploy-state target.commit != release.current commit")
+if state.get("status") == "SUCCESS":
+    if state.get("running", {}).get("appIsTarget") is not True:
+        errors.append("SUCCESS 状态但 running.appIsTarget 不为 true")
+    if state.get("migration", {}).get("status") != "applied":
+        errors.append("SUCCESS 状态但 migration.status 不是 applied")
+manifest_path = cur.get("manifestPath")
+if manifest_path:
+    try:
+        data = open(manifest_path, "rb").read()
+    except Exception as e:
+        errors.append(f"manifest 不可读：{e}")
+    else:
+        if hashlib.sha256(data).hexdigest() != cur.get("manifestSha256"):
+            errors.append("manifest SHA256 不一致")
+        manifest = json.loads(data)
+        if manifest.get("commit") != cur.get("commit"):
+            errors.append("manifest commit 与 release.commit 不一致")
+        if manifest.get("appDigest") != cur.get("digest"):
+            errors.append("manifest appDigest 与 release.digest 不一致")
+        if manifest.get("migrateDigest") != cur.get("migrateDigest"):
+            errors.append("manifest migrateDigest 与 release.migrateDigest 不一致")
+        if manifest.get("ciRunUrl") != cur.get("ciRunUrl"):
+            errors.append("manifest ciRunUrl 与 release.ciRunUrl 不一致")
+if errors:
+    for e in errors: print(e, file=sys.stderr)
+    sys.exit(1)
+print("release/images/deploy-state/manifest 一致")
+PY
 }

@@ -36,12 +36,14 @@ test("CSP 头存在、nonce 注入脚本，首页无违规且主题切换正常"
   await expect(page.getByRole("heading", { name: "SynapseAI 2.0" })).toBeVisible();
   await assertNoViolations(page);
 
+  // WebKit 的 hydration 比 Chromium 慢；等待客户端 listener 就绪再点击，避免点击落在水合前。
+  await page.waitForTimeout(1_000);
   const toggle = page.getByRole("button", { name: /切换到深色主题/ }).first();
   await toggle.click();
-  await expect(page.locator("html")).toHaveClass(/dark/);
+  await expect.poll(async () => page.locator("html").getAttribute("class"), { timeout: 10_000 }).toMatch(/dark/);
   await assertNoViolations(page);
   await page.getByRole("button", { name: /切换到浅色主题/ }).first().click();
-  await expect(page.locator("html")).not.toHaveClass(/dark/);
+  await expect.poll(async () => page.locator("html").getAttribute("class"), { timeout: 10_000 }).not.toMatch(/dark/);
   await assertNoViolations(page);
 });
 

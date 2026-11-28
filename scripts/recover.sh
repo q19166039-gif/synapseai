@@ -7,7 +7,8 @@
 #   因此启动前必须用 images.env 记录的迁移镜像跑 `migrate status`，
 #   确认 schema 与旧应用兼容；不兼容就拒绝启动，交给人工前向修复或回滚方案。
 #
-# 本脚本只启动应用与入口，不写 release.json、不改 images.env、不动数据库结构。
+# 本脚本负责启动应用与入口；若存在未完成发布状态事务，会按意图重放 release/images/manifest，
+# 应用验证通过后再补 deploy-state 并清除意图；不触碰数据库结构。
 set -euo pipefail
 cd "$(dirname "$0")/.."
 # shellcheck source=scripts/lib.sh
@@ -38,6 +39,10 @@ done
 assert_test_mode_allowed
 require_cmd docker curl python3 flock
 acquire_lock
+
+# 若上次发布状态提交中断，先只重放正式文件（images/release/manifest），
+# 待应用启动并验证通过后再补 deploy-state 并清除意图。
+recover_pending_release_transaction prepare
 
 APP_IMAGE="$(images_env_value APP_IMAGE)"
 MIGRATE_IMAGE="$(images_env_value MIGRATE_IMAGE)"
@@ -95,5 +100,10 @@ verify_running_image "$APP_IMAGE" >/dev/null
 log "运行镜像与 images.env 记录一致"
 
 MIGRATION_STATE="applied"
-set_state SUCCESS "recovered" "使用 images.env 记录的版本恢复启动"
-log "恢复完成（未修改 release.json / images.env / 数据库结构）"
+if [ -f "$STATE_TXN_FILE" ]; then
+  apply_release_transaction "$STATE_TXN_FILE" --complete
+  log "未完成发布状态事务已在应用启动验证后提交"
+else
+  set_state SUCCESS "recovered" "使用 images.env 记录的版本恢复启动"
+fi
+log "恢复完成（数据库结构未变更；发布状态已按事务/现有记录对齐）"

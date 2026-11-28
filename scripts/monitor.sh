@@ -14,7 +14,7 @@ DISK_MAX_PERCENT="${DISK_MAX_PERCENT:-85}"
 MEM_MAX_PERCENT="${MEM_MAX_PERCENT:-90}"
 BACKUP_MAX_AGE_HOURS="${BACKUP_MAX_AGE_HOURS:-36}"
 JOURNAL_MAX_BYTES="${JOURNAL_MAX_BYTES:-1073741824}"
-STATUS="state/monitor-status.json"
+STATUS="${MONITOR_STATUS_FILE:-$STATE_DIR/monitor-status.json}"
 TMP="$(mktemp -d)"
 trap 'rm -rf "$TMP"' EXIT
 
@@ -92,7 +92,7 @@ fi
 # 7. 备份新鲜度与最近失败。
 backup_status="${BACKUP_ROOT:-backups}/status.json"
 python3 - "$backup_status" "$BACKUP_MAX_AGE_HOURS" > "$TMP/backup.txt" <<'PY' || true
-import datetime, json, os, sys
+import datetime, json, os, subprocess, sys
 path, max_age = sys.argv[1], float(sys.argv[2])
 try:
     data = json.load(open(path, encoding="utf-8"))
@@ -102,6 +102,21 @@ except Exception as e:
 last = data.get("lastSuccessAt")
 if not last:
     print("1|no successful backup recorded")
+    raise SystemExit(0)
+last_path = str(data.get("lastSuccessPath") or "")
+if not last_path or not os.path.isdir(last_path):
+    print(f"1|last successful backup path missing: {last_path or '<empty>'}")
+    raise SystemExit(0)
+if not os.path.isfile(os.path.join(last_path, "db.dump")) or not os.path.isfile(os.path.join(last_path, "SHA256SUMS")):
+    print(f"1|last successful backup incomplete: {last_path}")
+    raise SystemExit(0)
+try:
+    check = subprocess.run(["sha256sum", "-c", "SHA256SUMS"], cwd=last_path, capture_output=True, text=True, timeout=30)
+except Exception as e:
+    print(f"1|last successful backup checksum failed: {e}")
+    raise SystemExit(0)
+if check.returncode != 0:
+    print(f"1|last successful backup checksum failed: {last_path}")
     raise SystemExit(0)
 try:
     when = datetime.datetime.fromisoformat(last.replace("Z", "+00:00"))
@@ -149,8 +164,8 @@ else
   check journal_disk 0 "journalctl --disk-usage unavailable; skipped"
 fi
 
-mkdir -p state
-tmp_status="$(mktemp "state/.monitor.XXXXXX")"
+mkdir -p "$(dirname "$STATUS")"
+tmp_status="$(mktemp "$(dirname "$STATUS")/.monitor.XXXXXX")"
 FAILURES_JSON="$(printf '%s\n' "${FAILURES[@]:-}" | python3 -c 'import json,sys; print(json.dumps([x.strip() for x in sys.stdin if x.strip()], ensure_ascii=False))')" \
 CHECKS_JSON="$(printf '%s\n' "${CHECKS[@]:-}" | python3 -c 'import json,sys; print("["+",".join(x.strip() for x in sys.stdin if x.strip())+"]")')" \
 python3 > "$tmp_status" <<'PY'
