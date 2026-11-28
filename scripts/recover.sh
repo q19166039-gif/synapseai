@@ -40,6 +40,11 @@ assert_test_mode_allowed
 require_cmd docker curl python3 flock
 acquire_lock
 
+# R05：dry-run 不得重放正式发布事务。存在残留意图时直接拒绝，要求先执行正式 recover。
+if [ "$DRY_RUN" -eq 1 ] && [ -f "$STATE_TXN_FILE" ]; then
+  die "存在未完成发布状态事务（$STATE_TXN_FILE）：dry-run 不重放状态，请先执行正式 ./scripts/recover.sh"
+fi
+
 # 若上次发布状态提交中断，先只重放正式文件（images/release/manifest），
 # 待应用启动并验证通过后再补 deploy-state 并清除意图。
 recover_pending_release_transaction prepare

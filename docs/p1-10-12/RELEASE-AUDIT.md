@@ -52,7 +52,9 @@
    - 写 `deploy-state.json`；
    - 执行 `verify_state_consistency`；
    - 校验通过后删除意图。
-4. 任一步中断，意图保留。`recover.sh` 先重放 prepare，再用 `images.env` 的目标版本启动应用，验证通过后补完 complete。
+4. 任一步中断，意图保留。正式 `recover.sh` 先重放 prepare，再用 `images.env` 的目标版本启动应用，验证通过后补完 complete。
+   - `recover.sh --dry-run` 在 prepare **之前**检测意图：存在 `state-commit.json` 时直接拒绝，要求先执行正式 recover；
+   - dry-run 测试对 release、images.env、deploy-state、当前/归档 manifest、事务意图做前后 SHA256 对比，确认零重放、零状态修改。
 5. `deploy.sh` / `rollback.sh` 入口检测到残留意图时：
    - dry-run 直接拒绝，保证不改正式状态；
    - 非 dry-run 仅在运行镜像已等于目标时自动幂等补完；否则拒绝并提示先执行 `recover.sh`，不允许在旧事务上叠加新事务。

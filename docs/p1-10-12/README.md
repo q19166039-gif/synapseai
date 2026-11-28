@@ -9,6 +9,7 @@
 | [CONFIGURATION.md](./CONFIGURATION.md) | 仓库/生产配置边界、健康路径、漂移检查 |
 | [RELEASE-AUDIT.md](./RELEASE-AUDIT.md) | 发布清单、CI run/artifact 校验、部署锁、release 状态 |
 | [REVIEW-ROUND1.md](./REVIEW-ROUND1.md) | 第一轮独立审查 R01–R04/CSP 整改与证据索引 |
+| [REVIEW-ROUND2.md](./REVIEW-ROUND2.md) | 第二轮独立审查 R05–R07 整改与专项回归 |
 | [SECURITY-CSP.md](./SECURITY-CSP.md) | CSP nonce 策略、Report-Only/enforce 验证、剩余风险 |
 | [RSS-PUBLIC.md](./RSS-PUBLIC.md) | RSS 与公开站点可见性规则 |
 | [BACKUP-MONITORING.md](./BACKUP-MONITORING.md) | 备份保留、恢复保护、恢复演练、监控项与定时器 |
@@ -40,6 +41,7 @@
 | ARM64 容器 | 未完成 | PR CI `arm64-runtime` 因 GitHub 账户支付/额度失败未启动 |
 | 部署/回滚演练 | **通过** | 本地隔离 compose：两版本部署、重复部署、dry-run、prepare 中断 recover、rollback、失败不改状态 |
 | 从仓库重建环境 | 部分通过 | 用仓库源码构建 app/migrator 镜像并在空库完成部署；基础镜像使用本地加速地址，未覆盖 ARM64 与公网 TLS |
+| 第二轮 R05–R07 专项 | **通过** | dry-run 零重放、备份状态所有权、恢复项目/容器/卷身份与生产备份绑定；详见 [REVIEW-ROUND2.md](./REVIEW-ROUND2.md) |
 
 ## 生产影响
 

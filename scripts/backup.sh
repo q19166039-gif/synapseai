@@ -34,9 +34,12 @@ STAMP=""
 OUT=""
 TMP=""
 FAIL_DETAIL=""
+LOCK_HELD=0
 
-write_status() { # $1=success|failure $2=detail
+write_status() { # $1=attempt|success|failure $2=detail
   local state="$1" detail="${2:-}" tmp
+  # R06：只有成功持有备份锁的本进程才能改共享状态；未持锁进程只写自己的 failure 日志。
+  [ "$LOCK_HELD" = "1" ] || return 0
   mkdir -p "$FAILURE_DIR" 2>/dev/null || true
   tmp="$(mktemp "${BACKUP_ROOT}/.status.XXXXXX")" || return 1
   STATUS_FILE="$STATUS_FILE" STATUS_STATE="$state" STATUS_DETAIL="$detail" STATUS_KIND="$KIND" \
@@ -112,6 +115,7 @@ exec 8>>"$BACKUP_LOCK" || fail "无法打开备份锁：$BACKUP_LOCK"
 if ! flock -w "$BACKUP_LOCK_TIMEOUT" 8; then
   fail "等待备份锁超时（${BACKUP_LOCK_TIMEOUT}s）：$BACKUP_LOCK"
 fi
+LOCK_HELD=1
 chmod 600 "$BACKUP_LOCK" 2>/dev/null || fail "无法设置备份锁权限：$BACKUP_LOCK"
 
 # --- 同秒不冲突：在锁内选择唯一时间戳；带 -NN 后缀时仍参与轮转 ---

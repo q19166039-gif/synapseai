@@ -39,6 +39,8 @@
 
 备份开始即写 `running` 心跳；成功/失败会清除。失败不会覆盖 `lastSuccessAt` / `lastSuccessPath`。失败日志写入 `backups/failures/<stamp>-<pid>.log`。目录 700，文件 600；不打印凭据内容。
 
+**状态所有权（R06）**：只有成功取得 `BACKUP_LOCK` 并开始当前备份的进程可以更新共享 `status.json`。未取得锁的进程（包括锁等待超时）只写自己的 `failures/unknown-<pid>.log`，不会把持锁进程刚写的 `inProgress=true` 改成失败。实现上以 `LOCK_HELD=1` 作为更新共享状态的前置条件。
+
 ### 保留
 
 - 每日保留 `BACKUP_KEEP_DAILY`（默认 7）份。
@@ -67,11 +69,18 @@ RESTORE_AUTHORIZED=1 DEPLOY_ENV=test \
 
 1. `RESTORE_AUTHORIZED=1` + `--yes-confirm` + 显式 `--target`。
 2. 读取 compose 容器实际 `POSTGRES_DB`，必须与 `--target` 完全一致。
-3. 不以库名中的 `test` / `drill` 判断隔离；必须显式 `--target-class isolated|production`，默认 `production`。
-4. `DEPLOY_ENV=production` 时禁止声明 `isolated`；本地演练必须显式 `DEPLOY_ENV=test`。
-5. production 额外要求 `RESTORE_ALLOW_PRODUCTION=1` 和已校验的 `RESTORE_PRE_BACKUP`。
+3. 隔离不能只靠 `DEPLOY_ENV=test` 或 `--target-class isolated` 声明。脚本读取实际 Compose 项目、postgres 容器标签、`com.docker.compose.project.working_dir` 与 `/var/lib/postgresql/data` 的命名卷，要求：
+   - 项目、容器、工作目录均不等于生产身份 `synapseai` / `synapseai-postgres-1` / `/opt/synapseai`；
+   - 持久卷必须是命名卷，卷名不等于 `synapseai_pgdata`，且卷的 `com.docker.compose.project` 标签与容器项目一致；
+   - 目标库不等于生产库名 `synapseai`。
+4. 任一条件无法满足时，`isolated` 自动回落为 `production` 门禁；`DEPLOY_ENV=production` 也不采纳 `isolated`。本地演练仍需显式 `DEPLOY_ENV=test`。
+5. production 额外要求 `RESTORE_ALLOW_PRODUCTION=1` 和 `RESTORE_PRE_BACKUP`。恢复前备份必须：
+   - `SHA256SUMS` 全部通过；
+   - `pg_dump` 自定义归档头 `dbname` 等于实际 `--target`；
+   - `config.tar.gz` 中 `ENV_FILE` 的 `POSTGRES_DB` 等于实际 `--target`；
+   - `SHA256SUMS` 修改时间不超过 `RESTORE_PRE_BACKUP_MAX_AGE_HOURS`（默认 24h），且不能是未来时间。
 6. `pg_restore --single-transaction --exit-on-error --clean --if-exists`；任何 SQL 失败整体回滚。
-7. 恢复前校验备份 `SHA256SUMS` 全部文件。
+7. 恢复前校验待恢复备份 `SHA256SUMS` 全部文件。
 
 `pg_restore --clean` 会删除目标库对象，必须确认目标身份后再执行。生产环境不在本批次执行任何破坏性恢复测试。
 
@@ -99,8 +108,11 @@ RESTORE_AUTHORIZED=1 DEPLOY_ENV=test \
 - `--target` 与实际 `POSTGRES_DB` 不一致：拒绝。
 - 默认 `production` / 未提供生产授权与恢复前备份：拒绝。
 - `DEPLOY_ENV=production` 声明 `isolated`：拒绝。
-- `DEPLOY_ENV=test` + `isolated`：正常恢复。
-- 制造目标视图依赖冲突后恢复失败：`posts=2`、`audit_logs=1`、视图仍存在，证明单事务未留下部分恢复状态。
+- `DEPLOY_ENV=test` + 物理隔离证明通过：正常恢复，恢复后 `posts=2`、`audit_logs=1`。
+- 仅 `DEPLOY_ENV=test` + 目标库名 `synapseai`：回落 production 门禁并拒绝。
+- 假 Docker 身份返回生产项目/容器/卷：即使 `DEPLOY_ENV=test` 且声明 `isolated`，仍回落 production 并拒绝。
+- production 恢复前备份同目标且新鲜：通过 dry-run；源库不一致、过旧 48h、缺少生产授权：分别拒绝。
+- 制造目标视图依赖冲突后恢复失败：`posts=2`、`audit_logs=1`、视图仍存在，证明单事务未留下部分恢复状态（第一轮证据，本轮恢复脚本未改 SQL 事务部分）。
 
 ## 轻量监控
 
