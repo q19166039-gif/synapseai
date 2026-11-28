@@ -8,7 +8,7 @@ const DB_URL = process.env.DATABASE_URL;
 const SESSION_COOKIE = process.env.SYNAPSE_TEST_MODE === "1" ? "synapseai_test_session" : "__Host-synapseai_session";
 const CSRF_COOKIE = process.env.SYNAPSE_TEST_MODE === "1" ? "synapseai_test_csrf" : "__Host-synapseai_csrf";
 
-test.describe.configure({ mode: "serial" });
+test.describe.configure({ mode: "serial", retries: 0 });
 
 let db: Client;
 
@@ -117,11 +117,7 @@ test("登录失败 5 次后限流", async ({ page }) => {
 });
 
 test("恶意 next 参数不会跳出站外，且只允许规范化 /admin 子路径", async ({ page }) => {
-  // 应用有 40 次/分钟的进程内全局登录预算。本文件与前序后台用例在 CI 60 秒内
-  // 会累计到上限，并因串行重试放大；等待一个完整窗口后再留出调度余量，避免
-  // 边界秒差让首个登录仍落入上一窗口。
-  test.setTimeout(180_000);
-  await page.waitForTimeout(90_000);
+  // 后台其余用例已复用同一管理员会话，本文件自身登录次数保持在全局预算内。
   const cases = [
     "https://evil.example/steal",
     "/admin/../login",

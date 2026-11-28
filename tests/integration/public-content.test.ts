@@ -19,6 +19,7 @@ const {
   getPublicTagBySlug,
   searchPublishedPosts,
   listPublicSitemapPosts,
+  listPublicFeedPosts,
 } = await import("@/server/db/posts");
 const {
   SEARCH_MAX_PAGE,
@@ -261,6 +262,22 @@ describe("中文子串搜索", () => {
       pageSize: 10,
     });
     expect(longQuery.total).toBe(0);
+  });
+});
+
+describe("RSS Feed 白名单", () => {
+  it("只返回 PUBLISHED 且已到发布时间的文章，不含草稿/归档/未来文章", async () => {
+    const items = await listPublicFeedPosts();
+    const own = items.filter((item) => item.slug.endsWith(suffix));
+    expect(own.map((item) => item.slug).sort()).toEqual(
+      [`category-hit-${suffix}`, `content-hit-${suffix}`, `summary-hit-${suffix}`, `title-hit-${suffix}`].sort(),
+    );
+    expect(own.every((item) => item.slug !== `draft-${suffix}`)).toBe(true);
+    expect(own.every((item) => item.slug !== `archived-${suffix}`)).toBe(true);
+    expect(Object.keys(own[0] ?? {}).sort()).toEqual(
+      ["category", "publishedAt", "slug", "summary", "title", "updatedAt"],
+    );
+    expect(own[0]?.category).toEqual({ name: expect.any(String) });
   });
 });
 

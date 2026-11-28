@@ -93,6 +93,9 @@ log "演练开始：source=$SOURCE_DB target=$TARGET_DB mode=$MODE"
 # ---- 1. 样本数据（幂等）----
 SAMPLESQL="
 INSERT INTO users (id, email, name, role, status, created_at, updated_at)
+VALUES ('22222222-2222-2222-2222-222222222222', 'drill-admin@example.com', '演练管理员', 'ADMIN', 'ACTIVE', now(), now())
+ON CONFLICT (email) DO NOTHING;
+INSERT INTO users (id, email, name, role, status, created_at, updated_at)
 VALUES (gen_random_uuid(), 'drill-sample@example.com', '演练样本', 'AUTHOR', 'ACTIVE', now(), now())
 ON CONFLICT (email) DO NOTHING;
 INSERT INTO categories (id, slug, name, sort_order, created_at, updated_at)
@@ -101,6 +104,10 @@ ON CONFLICT (slug) DO NOTHING;
 INSERT INTO tags (id, slug, name, created_at, updated_at)
 VALUES (gen_random_uuid(), 'drill-tag', '演练标签', now(), now())
 ON CONFLICT (slug) DO NOTHING;
+INSERT INTO audit_logs (id, actor_id, actor_email, action, resource_type, resource_id, metadata, created_at)
+SELECT '11111111-1111-1111-1111-111111111111', u.id, u.email, 'drill.restore', 'backup', 'drill', '{\"drill\":true}'::jsonb, now()
+FROM users u WHERE u.email = 'drill-admin@example.com'
+ON CONFLICT (id) DO NOTHING;
 "
 query "$SOURCE_DB" "$SAMPLESQL" >/dev/null
 
@@ -145,9 +152,14 @@ for table in users sessions posts categories tags post_tags audit_logs; do
   compare "$table 行数" "SELECT count(*) FROM $table;"
 done
 compare "users.email 集合哈希" "SELECT md5(string_agg(email, ',' ORDER BY email)) FROM users;"
+compare "管理员角色/状态哈希" "SELECT md5(string_agg(email || ':' || role::text || ':' || status::text, ',' ORDER BY email)) FROM users WHERE role='ADMIN';"
 compare "posts.slug 集合哈希" "SELECT md5(string_agg(slug, ',' ORDER BY slug)) FROM posts;"
+compare "文章正文/分类哈希" "SELECT md5(string_agg(slug || ':' || title || ':' || content || ':' || status::text || ':' || COALESCE(category_id::text, '-'), ',' ORDER BY slug)) FROM posts;"
+compare "分类字段哈希" "SELECT md5(string_agg(slug || ':' || name || ':' || COALESCE(description, '-') || ':' || sort_order::text, ',' ORDER BY slug)) FROM categories;"
+compare "标签字段哈希" "SELECT md5(string_agg(slug || ':' || name, ',' ORDER BY slug)) FROM tags;"
 compare "post_tags 关联哈希" "SELECT md5(string_agg(post_id::text || ':' || tag_id::text, ',' ORDER BY post_id, tag_id)) FROM post_tags;"
 compare "已发布文章发布时间" "SELECT md5(string_agg(slug || ':' || COALESCE(published_at::text, '-'), ',' ORDER BY slug)) FROM posts;"
+compare "审计日志内容哈希" "SELECT md5(string_agg(COALESCE(actor_email, '-') || ':' || action || ':' || resource_type || ':' || COALESCE(resource_id, '-') || ':' || COALESCE(metadata::text, '-'), ',' ORDER BY id)) FROM audit_logs;"
 
 # ---- 5. 恢复库上的约束验证 ----
 if query "$TARGET_DB" "INSERT INTO posts (id, slug, title, content, status, author_id, created_at, updated_at) SELECT gen_random_uuid(), 'drill-post', '重复', 'x', 'DRAFT', author_id, now(), now() FROM posts WHERE slug='drill-post';" >/dev/null 2>&1; then

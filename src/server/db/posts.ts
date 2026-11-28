@@ -501,3 +501,21 @@ export async function listPublicSitemapPosts(now = new Date()) {
     orderBy: [{ publishedAt: "desc" }, { id: "asc" }],
   });
 }
+
+/** RSS 用：只返回已发布且已到发布时间的最新文章，不读取草稿/归档。 */
+export async function listPublicFeedPosts(now = new Date(), take = 40) {
+  const prisma = getPrisma();
+  return prisma.post.findMany({
+    where: publicPostWhere(now),
+    select: {
+      title: true,
+      slug: true,
+      summary: true,
+      publishedAt: true,
+      updatedAt: true,
+      category: { select: { name: true } },
+    },
+    orderBy: [{ publishedAt: "desc" }, { id: "asc" }],
+    take: Math.min(Math.max(1, take), 100),
+  });
+}

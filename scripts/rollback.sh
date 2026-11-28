@@ -51,6 +51,7 @@ done
 assert_test_mode_allowed
 require_cmd docker curl python3 flock
 acquire_lock
+guard_pending_release_transaction "$([ "$DRY_RUN" -eq 1 ] && echo dry-run || echo repair)"
 FAIL_STAGE="validate"
 on_exit() {
   local rc="${1:-1}"
@@ -98,17 +99,35 @@ APP_IMAGE_DIGEST="$(resolve_image_digest "$IMAGE_REF")"
 MIGRATE_IMAGE_DIGEST="$(resolve_image_digest "$MIGRATE_IMAGE")"
 log "回滚目标: $IMAGE_REF (digest $APP_IMAGE_DIGEST, commit ${APP_COMMIT:-未知})"
 
-if [ -n "$MANIFEST" ]; then
-  MANIFEST_APP="$(MANIFEST_JSON="$(cat "$MANIFEST")" python3 -c 'import json,os;print(json.loads(os.environ["MANIFEST_JSON"]).get("commit",""))')"
-  [ -n "${APP_COMMIT:-}" ] || APP_COMMIT="$MANIFEST_APP"
-  verify_release_manifest "$MANIFEST" "$APP_IMAGE_DIGEST" "$MIGRATE_IMAGE_DIGEST" "${APP_COMMIT:-}" >/dev/null \
-    || die "发布清单校验失败：目标镜像与清单不对应（appDigest / migrateDigest / commit 必须齐全一致）"
+# R01：回滚必须绑定目标版本的真实发布清单。优先显式 --manifest，
+# 否则只使用 previous 记录中归档的清单；生产环境没有清单直接拒绝，不能再以任意成功 run 代替。
+if [ -z "$MANIFEST" ]; then
+  PREV_MANIFEST="$(release_field previous manifestPath)"
+  if [ -n "$PREV_MANIFEST" ] && [ -r "$PREV_MANIFEST" ]; then
+    MANIFEST="$PREV_MANIFEST"
+    log "使用 previous 记录的发布清单: $MANIFEST"
+  fi
+fi
+if [ "$DEPLOY_ENV" = "production" ] && [ "$DEPLOY_TEST_MODE" != "1" ] && [ -z "$MANIFEST" ]; then
+  die "生产回滚必须提供目标版本 --manifest（或 previous 中已归档的 manifestPath）；禁止无清单回滚"
 fi
 
-# 回滚与部署使用同一套 CI 门禁
-if [ -n "$APP_COMMIT" ]; then
-  CI_URL="$(verify_ci_success "$APP_COMMIT")" || die "目标 commit $APP_COMMIT 未通过 CI 门禁，拒绝回滚"
-  log "CI 门禁通过: $CI_URL"
+MANIFEST_CI_URL=""
+if [ -n "$MANIFEST" ]; then
+  MANIFEST_COMMIT="$(MANIFEST_JSON="$(cat "$MANIFEST")" python3 -c 'import json,os;print(json.loads(os.environ["MANIFEST_JSON"]).get("commit",""))')"
+  DEPLOY_COMMIT="${APP_COMMIT:-$MANIFEST_COMMIT}"
+  [ -n "$DEPLOY_COMMIT" ] || die "无法从镜像或清单确定回滚 commit"
+  MANIFEST_CI_URL="$(verify_release_manifest "$MANIFEST" "$APP_IMAGE_DIGEST" "$MIGRATE_IMAGE_DIGEST" "$DEPLOY_COMMIT")" \
+    || die "发布清单校验失败：目标镜像与清单不对应（appDigest / migrateDigest / commit 必须齐全一致）"
+  verify_manifest_ci_run "$MANIFEST" "$DEPLOY_COMMIT" "$MANIFEST_CI_URL" \
+    || die "发布清单 artifact 与 CI run 校验失败"
+  CI_URL="$MANIFEST_CI_URL"
+  log "发布清单校验通过：$MANIFEST（CI=$CI_URL）"
+else
+  [ "$DEPLOY_TEST_MODE" = "1" ] || die "非测试模式禁止无清单回滚"
+  CI_URL="$(verify_ci_success "${APP_COMMIT:-unknown}")" || die "回滚 CI 门禁失败"
+  DEPLOY_COMMIT="${APP_COMMIT:-unknown}"
+  log "CI 门禁通过（测试模式）: $CI_URL"
 fi
 
 # --- schema 兼容性检查：目标版本 migrations 必须与数据库现状一致 ---
@@ -139,6 +158,7 @@ log "回滚前版本: ${CURRENT_IMAGE:-未记录} ${CURRENT_DIGEST:-}"
 log "回滚前 previous: ${PREVIOUS_BEFORE:-无}"
 
 if [ "$DRY_RUN" -eq 1 ]; then
+  [ ! -f "$STATE_TXN_FILE" ] || die "存在未完成发布状态事务（$STATE_TXN_FILE），dry-run 不修改状态；请先运行 ./scripts/recover.sh"
   log "dry-run：校验通过，未做任何变更"
   exit 0
 fi
@@ -156,11 +176,10 @@ log "readyz 通过"
 RUNNING_ID="$(verify_running_image "$IMAGE_REF")"
 log "运行镜像 ID 校验通过: $RUNNING_ID"
 
-# 记录：current=回滚目标（含迁移镜像 ref/digest），previous=回滚前版本
-persist_images "$IMAGE_REF" "$APP_IMAGE_DIGEST" "$MIGRATE_IMAGE" "$MIGRATE_IMAGE_DIGEST"
-write_release "$IMAGE_REF" "$APP_IMAGE_DIGEST" "${APP_COMMIT:-unknown}" "manual-rollback" \
-  "$MIGRATE_IMAGE" "$MIGRATE_IMAGE_DIGEST"
-set_state SUCCESS "rolled-back" "回滚至 $IMAGE_REF"
+# 记录：current=回滚目标（含迁移镜像 ref/digest），previous=回滚前版本。
+# 有清单时同步归档并写入清单路径/SHA；release 的 ciRunUrl 来自清单，不用 manual-rollback 替代。
+TXN="$(begin_release_transaction "rollback" "$IMAGE_REF" "$APP_IMAGE_DIGEST" "$MIGRATE_IMAGE" "$MIGRATE_IMAGE_DIGEST" "$DEPLOY_COMMIT" "$CI_URL" "$MANIFEST" "SUCCESS" "rolled-back" "回滚至 $IMAGE_REF")"   || die "写回滚状态事务意图失败"
+apply_release_transaction "$TXN"
 
 log "回滚成功（仅镜像回退，数据库结构未变更）"
 log "  current  : $IMAGE_REF"

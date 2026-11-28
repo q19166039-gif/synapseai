@@ -1,5 +1,6 @@
 import Link from "next/link";
 import type { Metadata } from "next";
+import { headers } from "next/headers";
 import { notFound } from "next/navigation";
 import { cache } from "react";
 import { ArticleEnhancers } from "@/components/public/article-enhancers";
@@ -85,10 +86,11 @@ export default async function PostPage({ params }: { params: Promise<{ slug: str
     mainEntityOfPage: `https://blog.synapseai.dpdns.org/posts/${post.slug}`,
     keywords: post.tags.map((entry) => entry.tag.name).join(", "),
   }).replace(/</g, "\\u003c");
+  const nonce = (await headers()).get("x-nonce") ?? undefined;
 
   return (
     <div className="mx-auto w-full max-w-[1440px] px-4 py-8 sm:py-10">
-      <script type="application/ld+json" dangerouslySetInnerHTML={{ __html: jsonLd }} />
+      <script nonce={nonce} type="application/ld+json" dangerouslySetInnerHTML={{ __html: jsonLd }} />
       <div className="xl:grid xl:grid-cols-[180px_minmax(0,860px)_220px] xl:items-start xl:gap-8">
         <aside className="hidden xl:block xl:sticky xl:top-20 self-start" aria-label="分类导航">
           <p className="mb-2 text-xs font-medium uppercase tracking-widest text-[color:var(--muted)]">Categories</p>

@@ -1,0 +1,11 @@
+[Unit]
+Description=Run SynapseAI lightweight monitor every 5 minutes
+Documentation=https://github.com/q19166039-gif/synapseai/blob/main/docs/OPERATIONS.md
+
+[Timer]
+OnCalendar=*:0/5
+AccuracySec=1min
+Unit=synapseai-monitor.service
+
+[Install]
+WantedBy=timers.target

@@ -1,19 +1,13 @@
 import { expect, test, type Page } from "@playwright/test";
+import { loginAsAdmin } from "./helpers/admin-auth";
 
-const ADMIN_EMAIL = "admin@e2e.local";
-const ADMIN_PASSWORD = "Admin-Test-2026x";
 const suffix = `${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
 
 test.describe.configure({ mode: "serial" });
 test.setTimeout(120_000);
 
 async function login(page: Page) {
-  await page.goto("/admin");
-  await expect(page).toHaveURL(/\/login/);
-  await page.getByLabel("邮箱").fill(ADMIN_EMAIL);
-  await page.getByLabel("密码").fill(ADMIN_PASSWORD);
-  await page.getByRole("button", { name: "登录", exact: true }).click();
-  await expect(page).toHaveURL(/\/admin$/);
+  await loginAsAdmin(page);
 }
 
 async function openFirstPost(page: Page) {
