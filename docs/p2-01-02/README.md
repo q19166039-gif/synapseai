@@ -1,13 +1,15 @@
 # P2-01～P2-02 课程基础与后台管理
 
-本目录是第二阶段第一批施工批次的工程记录。批次完成后只创建独立 PR，**不合并、不部署**，生产环境保持第一阶段验收状态，等待 ChatGPT 独立源码审查。
+> **2026-11-29 最终状态**：PR #17 已合并，main CI 与 ARM64 镜像发布成功，大阪生产已完成 `0003_courses` 迁移和正式部署，验收结论 `PASS`。完整证据见 [P2-01-02-PRODUCTION-ACCEPTANCE.md](./P2-01-02-PRODUCTION-ACCEPTANCE.md)。
+
+本目录同时保留第二阶段第一批施工批次的工程记录和最终生产验收记录。施工阶段曾按“只创建独立 PR、不合并、不部署”执行；合并与部署是在 ChatGPT 第二轮 PASS 后另行授权的动作。
 
 - 施工日期：2026-11-29（北京时间）
 - 分支：`feat/p2-01-02-course-foundation`
 - 基线：`2b7c31ca4ae66e3e1231ef7522aa99eb32309358`（GitHub `main`，第一阶段 P1-FINAL 合并提交）
 - 本批次范围：课程基础数据模型、后台课程管理、章节编辑器
 - 本批次不做：交互式习题、自动评分、错题本、学习进度、学习统计、AI 出题/发布 API、公众注册、多人协作、附件系统、公开课程学习页
-- 生产影响：无。未修改生产数据库、未部署、未重启生产服务、未启动 P2-03
+- 生产影响：施工阶段无；2026-11-29 第二轮 PASS 后，PR #17 合并、main 发布并部署大阪生产，详见生产验收报告
 
 ## 1. 基线核验
 
@@ -297,5 +299,24 @@ src/
 - PR：<https://github.com/q19166039-gif/synapseai/pull/17>
 - 整改代码提交 CI：run [46267815277](https://github.com/q19166039-gif/synapseai/actions/runs/46267815277)，12 个执行 job 全部成功，发布 job 按 PR 阶段跳过
 - 整改 HEAD：`c6d4c59f30bcded93815ed858279e7fab17e3e2c`；本文档提交后的最终 HEAD 以 PR checks 为准
-- 交付状态：**未合并、未部署，等待 ChatGPT 第二轮定向源码审查（C01～C04）**
+- 交付状态：**已合并、已部署**
+
+## 15. 合并与生产验收
+
+2026-11-29 ChatGPT 第二轮定向源码审查结论 `PASS` 后，本批次进入正式合并与生产部署：
+
+| 项目 | 结果 |
+|---|---|
+| 批准 HEAD | `2aef10f1b5ae8d48852d05912218f84001231301` |
+| PR #17 | `MERGED`，合并提交 `964bbce9aacff1267053fbcf2943c9d388830099` |
+| main CI | run [46270682694](https://github.com/q19166039-gif/synapseai/actions/runs/46270682694)，全部 Job 成功 |
+| 生产 app | `sha256:829b49cbd255171eb30b33f5e244350d599857ec7d191728e94dc78b18c94b05` |
+| 生产 migrator | `sha256:5a458d8994120d67a1da506c44fea7e08b826e1e3153637bc91ddd825051bbcc` |
+| `0003_courses` | `2026-11-29T14:17:04Z` 应用 |
+| 验收结论 | `PASS` |
+
+生产课程后台截图见 `production-screenshots/`；完整发布审计链、迁移/权限、健康、备份、回滚 dry-run、隔离测试和剩余风险见：
+
+- [P2-01-02-PRODUCTION-ACCEPTANCE.md](./P2-01-02-PRODUCTION-ACCEPTANCE.md)
+
 </content>
