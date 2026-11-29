@@ -13,6 +13,7 @@ const SINGLE_PROMPT = "以下哪一项是公开课程的主数据来源";
 const SHOT_DIR = "docs/p2-05-06/screenshots";
 
 let db: Client;
+let resetDb: Client;
 let learnerId = "";
 let sessionCookies: Awaited<ReturnType<Page["context"]>>["cookies"] extends never ? never : Array<{ name: string; value: string; domain: string; path: string; expires: number; httpOnly: boolean; secure: boolean; sameSite: "Strict" | "Lax" | "None" }> = [];
 
@@ -22,16 +23,22 @@ test.beforeAll(async () => {
   if (!url) throw new Error("E2E 需要 DATABASE_URL");
   db = new Client({ connectionString: url });
   await db.connect();
-  await db.query("delete from login_attempts");
-  await db.query("update users set status='ACTIVE' where email=$1", [LEARNER_EMAIL]);
-  const row = await db.query<{ id: string }>("select id from users where email=$1", [LEARNER_EMAIL]);
+
+  // 清理测试夹具需要绕过应用账户的不可变/不可删权限；应用账户本身仍按 roles.sql 受限。
+  const resetUrl = process.env.ADMIN_DATABASE_URL ?? url;
+  resetDb = new Client({ connectionString: resetUrl });
+  await resetDb.connect();
+  await resetDb.query("delete from login_attempts");
+  await resetDb.query("update users set status='ACTIVE' where email=$1", [LEARNER_EMAIL]);
+  const row = await resetDb.query<{ id: string }>("select id from users where email=$1", [LEARNER_EMAIL]);
   learnerId = row.rows[0]!.id;
-  await db.query("delete from wrong_answers where user_id=$1", [learnerId]);
-  await db.query("delete from exercise_attempts where user_id=$1", [learnerId]);
-  await db.query("delete from learning_progress where user_id=$1", [learnerId]);
+  await resetDb.query("delete from wrong_answers where user_id=$1", [learnerId]);
+  await resetDb.query("delete from exercise_attempts where user_id=$1", [learnerId]);
+  await resetDb.query("delete from learning_progress where user_id=$1", [learnerId]);
 });
 
 test.afterAll(async () => {
+  await resetDb?.end().catch(() => {});
   await db?.end().catch(() => {});
 });
 
