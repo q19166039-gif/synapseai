@@ -5,7 +5,7 @@ import { getPrisma } from "./client";
  *
  * 两层检查：
  *   1. 连通性：SELECT 1，验证「连接建立 + 凭据认证 + 查询执行」
- *   2. 业务 schema：确认迁移已应用且七张业务表可访问
+ *   2. 业务 schema：确认迁移已应用且十张业务表可访问
  *      —— 数据库可连接但表不存在时，部署阶段不能算成功
  *
  * 超时：Promise.race 只限制"等待时间"，不会取消已发出的查询。真正的取消依赖
@@ -50,7 +50,10 @@ export async function checkDatabase(timeoutMs = DEFAULT_TIMEOUT_MS): Promise<Dat
             to_regclass('public.categories'),
             to_regclass('public.tags'),
             to_regclass('public.post_tags'),
-            to_regclass('public.audit_logs')
+            to_regclass('public.audit_logs'),
+            to_regclass('public.courses'),
+            to_regclass('public.course_sections'),
+            to_regclass('public.lessons')
           ) AS present,
           num_nonnulls(to_regclass('public._prisma_migrations')) AS migrations
       `,
@@ -67,7 +70,7 @@ export async function checkDatabase(timeoutMs = DEFAULT_TIMEOUT_MS): Promise<Dat
         timeout,
       ])) as [unknown, Array<{ present: number; migrations: number }>];
       const row = schemaRows[0];
-      const schemaReady = Number(row?.present ?? 0) === 7 && Number(row?.migrations ?? 0) >= 1;
+      const schemaReady = Number(row?.present ?? 0) === 10 && Number(row?.migrations ?? 0) >= 1;
       return { ok: schemaReady, latencyMs: Date.now() - startedAt, schemaReady };
     } finally {
       if (timer) clearTimeout(timer);

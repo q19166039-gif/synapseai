@@ -16,17 +16,17 @@ datasource db {
 
 /// 用户
 model User {
-  id            String    @id @default(uuid()) @db.Uuid
-  email         String    @unique @db.VarChar(254)
-  name          String?   @db.VarChar(120)
+  id            String     @id @default(uuid()) @db.Uuid
+  email         String     @unique @db.VarChar(254)
+  name          String?    @db.VarChar(120)
   // 凭据登录用：永远只存哈希，不存明文
-  passwordHash  String?   @map("password_hash") @db.VarChar(255)
-  emailVerified DateTime? @map("email_verified") @db.Timestamptz(3)
-  image         String?   @db.VarChar(500)
-  role          UserRole  @default(READER)
+  passwordHash  String?    @map("password_hash") @db.VarChar(255)
+  emailVerified DateTime?  @map("email_verified") @db.Timestamptz(3)
+  image         String?    @db.VarChar(500)
+  role          UserRole   @default(READER)
   status        UserStatus @default(ACTIVE)
-  createdAt     DateTime  @default(now()) @map("created_at") @db.Timestamptz(3)
-  updatedAt     DateTime  @updatedAt @map("updated_at") @db.Timestamptz(3)
+  createdAt     DateTime   @default(now()) @map("created_at") @db.Timestamptz(3)
+  updatedAt     DateTime   @updatedAt @map("updated_at") @db.Timestamptz(3)
 
   sessions  Session[]
   posts     Post[]
@@ -173,4 +173,82 @@ enum PostStatus {
   DRAFT
   PUBLISHED
   ARCHIVED
+}
+
+/// 课程状态（独立枚举，避免课程与文章生命周期耦合）
+enum CourseStatus {
+  DRAFT
+  PUBLISHED
+  ARCHIVED
+}
+
+/// 课程
+model Course {
+  id          String       @id @default(uuid()) @db.Uuid
+  slug        String       @unique @db.VarChar(160)
+  title       String       @db.VarChar(200)
+  summary     String?      @db.VarChar(500)
+  description String       @default("") @db.Text
+  difficulty  String       @default("BEGINNER") @db.VarChar(40)
+  status      CourseStatus @default(DRAFT)
+  sortOrder   Int          @default(0) @map("sort_order")
+  version     Int          @default(1)
+  createdAt   DateTime     @default(now()) @map("created_at") @db.Timestamptz(3)
+  updatedAt   DateTime     @updatedAt @map("updated_at") @db.Timestamptz(3)
+  publishedAt DateTime?    @map("published_at") @db.Timestamptz(3)
+
+  sections CourseSection[]
+  lessons  Lesson[]
+
+  @@index([status, sortOrder])
+  @@index([updatedAt])
+  @@map("courses")
+}
+
+/// 课程分组
+model CourseSection {
+  id        String   @id @default(uuid()) @db.Uuid
+  courseId  String   @map("course_id") @db.Uuid
+  title     String   @db.VarChar(200)
+  summary   String?  @db.VarChar(500)
+  sortOrder Int      @map("sort_order")
+  version   Int      @default(1)
+  createdAt DateTime @default(now()) @map("created_at") @db.Timestamptz(3)
+  updatedAt DateTime @updatedAt @map("updated_at") @db.Timestamptz(3)
+
+  course  Course   @relation(fields: [courseId], references: [id], onDelete: Restrict)
+  lessons Lesson[]
+
+  @@unique([courseId, id])
+  @@unique([courseId, sortOrder])
+  @@index([courseId])
+  @@map("course_sections")
+}
+
+/// 课程章节
+model Lesson {
+  id                 String       @id @default(uuid()) @db.Uuid
+  courseId           String       @map("course_id") @db.Uuid
+  sectionId          String       @map("section_id") @db.Uuid
+  slug               String       @db.VarChar(160)
+  title              String       @db.VarChar(200)
+  summary            String?      @db.VarChar(500)
+  content            String       @default("") @db.Text
+  learningObjectives String?      @map("learning_objectives") @db.Text
+  estimatedMinutes   Int          @default(15) @map("estimated_minutes")
+  sortOrder          Int          @map("sort_order")
+  status             CourseStatus @default(DRAFT)
+  version            Int          @default(1)
+  createdAt          DateTime     @default(now()) @map("created_at") @db.Timestamptz(3)
+  updatedAt          DateTime     @updatedAt @map("updated_at") @db.Timestamptz(3)
+  publishedAt        DateTime?    @map("published_at") @db.Timestamptz(3)
+
+  course  Course        @relation(fields: [courseId], references: [id], onDelete: Restrict)
+  section CourseSection @relation(fields: [courseId, sectionId], references: [courseId, id], onDelete: Restrict)
+
+  @@unique([courseId, slug])
+  @@unique([sectionId, sortOrder])
+  @@index([courseId, status])
+  @@index([sectionId, status, sortOrder])
+  @@map("lessons")
 }
