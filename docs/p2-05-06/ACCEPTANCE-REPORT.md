@@ -179,7 +179,8 @@ corepack pnpm course:import --manifest path/to/course.json --apply
 
 - 功能分支：`feat/p2-05-06-learning-progress`
 - 功能 PR：https://github.com/q19166039-gif/synapseai/pull/20
-- 最终功能 HEAD：`d9d22d9bc5e88dc5554c6e7bb20aa03d6e14b62e`
+- 已验证代码 HEAD（CI 全绿）：`d9d22d9bc5e88dc5554c6e7bb20aa03d6e14b62e`
+- 后续文档提交不改变产品代码；最终 HEAD 的 CI 结果以 PR 最新运行为准
 - GitHub CI：https://github.com/q19166039-gif/synapseai/actions/runs/46302246899 全部通过
 - E2E 首次 CI 失败原因：测试夹具用应用账户删除学习表，被 `roles.sql` 正确拒绝；已改为测试夹具用独立管理员连接清理，应用运行时仍保持最小权限
 - 未合并、未部署、未启动下一批
