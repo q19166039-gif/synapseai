@@ -86,7 +86,7 @@ describe("迁移与连接", () => {
     expect(rows[0]?.one).toBe(1);
   });
 
-  it("十张业务表都存在", async () => {
+  it("十三张业务表都存在", async () => {
     const rows = await prisma.$queryRaw<Array<{ table_name: string }>>`
       SELECT table_name FROM information_schema.tables
       WHERE table_schema = 'public' AND table_type = 'BASE TABLE'
@@ -103,6 +103,9 @@ describe("迁移与连接", () => {
       "courses",
       "course_sections",
       "lessons",
+      "exercises",
+      "exercise_choices",
+      "lesson_exercises",
     ]) {
       expect(names).toContain(table);
     }

@@ -67,7 +67,7 @@ ALTER DEFAULT PRIVILEGES FOR ROLE synapseai_migrator IN SCHEMA public
 DO $$
 DECLARE
   t text;
-  business_tables text[] := ARRAY['users', 'sessions', 'posts', 'categories', 'tags', 'post_tags', 'login_attempts', 'courses', 'course_sections', 'lessons'];
+  business_tables text[] := ARRAY['users', 'sessions', 'posts', 'categories', 'tags', 'post_tags', 'login_attempts', 'courses', 'course_sections', 'lessons', 'exercises', 'exercise_choices', 'lesson_exercises'];
 BEGIN
   FOREACH t IN ARRAY business_tables LOOP
     IF to_regclass('public.' || t) IS NOT NULL THEN

@@ -243,12 +243,89 @@ model Lesson {
   updatedAt          DateTime     @updatedAt @map("updated_at") @db.Timestamptz(3)
   publishedAt        DateTime?    @map("published_at") @db.Timestamptz(3)
 
-  course  Course        @relation(fields: [courseId], references: [id], onDelete: Restrict)
-  section CourseSection @relation(fields: [courseId, sectionId], references: [courseId, id], onDelete: Restrict)
+  course         Course           @relation(fields: [courseId], references: [id], onDelete: Restrict)
+  section        CourseSection    @relation(fields: [courseId, sectionId], references: [courseId, id], onDelete: Restrict)
+  lessonExercises LessonExercise[]
 
   @@unique([courseId, slug])
+  @@unique([courseId, id])
   @@unique([sectionId, sortOrder])
   @@index([courseId, status])
   @@index([sectionId, status, sortOrder])
   @@map("lessons")
+}
+
+/// 习题类型。场景分析题留给后续批次，不进入本轮枚举。
+enum ExerciseType {
+  SINGLE_CHOICE
+  MULTIPLE_CHOICE
+  TRUE_FALSE
+  FILL_BLANK
+}
+
+/// 习题状态。与课程状态独立，避免两套生命周期互相耦合。
+enum ExerciseStatus {
+  DRAFT
+  PUBLISHED
+  ARCHIVED
+}
+
+/// 独立习题。正确答案/解析仅后台可见，公开查询显式排除。
+model Exercise {
+  id          String         @id @default(uuid()) @db.Uuid
+  type        ExerciseType
+  prompt      String         @db.Text
+  // 解析只在判题响应中返回；公开题面不返回。
+  explanation String         @default("") @db.Text
+  // 判断题/填空题的答案数据；单选题/多选题的正确答案在 ExerciseChoice.isCorrect。
+  // 不在公开 select 中返回，也不能进入 RSC/HTML/API 初始状态。
+  answerData  Json?          @map("answer_data")
+  status      ExerciseStatus @default(DRAFT)
+  version     Int            @default(1)
+  createdAt   DateTime       @default(now()) @map("created_at") @db.Timestamptz(3)
+  updatedAt   DateTime       @updatedAt @map("updated_at") @db.Timestamptz(3)
+  publishedAt DateTime?      @map("published_at") @db.Timestamptz(3)
+
+  choices     ExerciseChoice[]
+  lessonLinks LessonExercise[]
+
+  @@index([status, type, updatedAt])
+  @@map("exercises")
+}
+
+/// 选择题选项。isCorrect 只在后台/判题事务中读取。
+model ExerciseChoice {
+  id         String   @id @default(uuid()) @db.Uuid
+  exerciseId String   @map("exercise_id") @db.Uuid
+  content    String   @db.Text
+  isCorrect  Boolean  @default(false) @map("is_correct")
+  sortOrder  Int      @map("sort_order")
+  createdAt  DateTime @default(now()) @map("created_at") @db.Timestamptz(3)
+
+  exercise Exercise @relation(fields: [exerciseId], references: [id], onDelete: Cascade)
+
+  @@unique([exerciseId, sortOrder])
+  @@index([exerciseId])
+  @@map("exercise_choices")
+}
+
+/// 章节-习题关联。courseId + lessonId 复合外键保证不能指向别课程章节；
+/// 同一题目可被多个章节复用，移除关联只删本行，不删除题目。
+model LessonExercise {
+  id         String   @id @default(uuid()) @db.Uuid
+  courseId   String   @map("course_id") @db.Uuid
+  lessonId   String   @map("lesson_id") @db.Uuid
+  exerciseId String   @map("exercise_id") @db.Uuid
+  sortOrder  Int      @map("sort_order")
+  createdAt  DateTime @default(now()) @map("created_at") @db.Timestamptz(3)
+  updatedAt  DateTime @updatedAt @map("updated_at") @db.Timestamptz(3)
+
+  lesson   Lesson   @relation(fields: [courseId, lessonId], references: [courseId, id], onDelete: Restrict)
+  exercise Exercise @relation(fields: [exerciseId], references: [id], onDelete: Restrict)
+
+  @@unique([lessonId, exerciseId])
+  @@unique([lessonId, sortOrder])
+  @@index([exerciseId])
+  @@index([courseId, lessonId])
+  @@map("lesson_exercises")
 }

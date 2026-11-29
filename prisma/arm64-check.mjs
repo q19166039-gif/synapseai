@@ -8,7 +8,8 @@
  *   的原生依赖问题，因此 ARM64 侧的检查改用纯 JS 的 pg 驱动执行 SQL，避免引入
  *   任何平台相关二进制；Prisma Client 的完整行为仍由 amd64 集成测试覆盖。
  *
- * 检查项：连接、SELECT 1、七张业务表、多表事务提交、事务回滚、唯一约束、外键约束。
+ * 检查项：连接、SELECT 1、十四张核心表、多表事务提交、事务回滚、唯一约束、外键约束、
+ * 习题与章节复合外键（跨课程关联必须被拒绝）。
  * 任一失败以非 0 退出，供 CI 判定。
  */
 import pg from "pg";
@@ -43,6 +44,35 @@ async function expectReject(name, sql, params = []) {
 
 const client = new pg.Client({ connectionString, connectionTimeoutMillis: 5000 });
 
+const LEARNING_IDS = {
+  courseA: "00000000-0000-4000-8000-0000000a0001",
+  courseB: "00000000-0000-4000-8000-0000000a0002",
+  sectionA: "00000000-0000-4000-8000-0000000b0001",
+  sectionB: "00000000-0000-4000-8000-0000000b0002",
+  lessonA: "00000000-0000-4000-8000-0000000c0001",
+  lessonB: "00000000-0000-4000-8000-0000000c0002",
+  exerciseA: "00000000-0000-4000-8000-0000000d0001",
+  exerciseB: "00000000-0000-4000-8000-0000000d0002",
+};
+
+async function cleanupLearningCheck() {
+  await client.query("DELETE FROM lesson_exercises WHERE course_id = ANY($1::uuid[])", [
+    [LEARNING_IDS.courseA, LEARNING_IDS.courseB],
+  ]);
+  await client.query("DELETE FROM exercises WHERE id = ANY($1::uuid[])", [
+    [LEARNING_IDS.exerciseA, LEARNING_IDS.exerciseB],
+  ]);
+  await client.query("DELETE FROM lessons WHERE course_id = ANY($1::uuid[])", [
+    [LEARNING_IDS.courseA, LEARNING_IDS.courseB],
+  ]);
+  await client.query("DELETE FROM course_sections WHERE course_id = ANY($1::uuid[])", [
+    [LEARNING_IDS.courseA, LEARNING_IDS.courseB],
+  ]);
+  await client.query("DELETE FROM courses WHERE id = ANY($1::uuid[])", [
+    [LEARNING_IDS.courseA, LEARNING_IDS.courseB],
+  ]);
+}
+
 const publishedContent = [
   "## ARM64 安全渲染样本",
   "",
@@ -71,6 +101,7 @@ try {
   await client.query("DELETE FROM categories WHERE slug = 'arm64-check-cat'");
   await client.query("DELETE FROM tags WHERE slug = 'arm64-check-tag'");
   await client.query("DELETE FROM users WHERE email = 'arm64-check@example.com'");
+  await cleanupLearningCheck();
 
   const one = await client.query("SELECT 1 AS one");
   pass("SELECT 1", `one=${one.rows[0].one}`);
@@ -80,12 +111,27 @@ try {
      WHERE table_schema = 'public' AND table_type = 'BASE TABLE'`,
   );
   const names = tables.rows.map((row) => row.table_name);
-  const expected = ["users", "sessions", "posts", "categories", "tags", "post_tags", "audit_logs", "login_attempts"];
+  const expected = [
+    "users",
+    "sessions",
+    "posts",
+    "categories",
+    "tags",
+    "post_tags",
+    "audit_logs",
+    "login_attempts",
+    "courses",
+    "course_sections",
+    "lessons",
+    "exercises",
+    "exercise_choices",
+    "lesson_exercises",
+  ];
   const missing = expected.filter((table) => !names.includes(table));
   if (missing.length === 0) {
-    pass("七张业务表", expected.join(","));
+    pass("十四张核心表", expected.join(","));
   } else {
-    fail("七张业务表", `缺少 ${missing.join(",")}`);
+    fail("十四张核心表", `缺少 ${missing.join(",")}`);
   }
 
   // 多表事务提交
@@ -135,6 +181,68 @@ try {
     [publishedContent, user.rows[0].id, category.rows[0].id],
   );
   pass("发布样本写入", `id=${published.rows[0].id}`);
+
+  // 课程、章节、习题与复合外键：ARM64 容器内验证 0004 新表可写，跨课程关联必须被数据库拒绝。
+  await client.query(
+    `INSERT INTO courses (id, slug, title, description, difficulty, status, sort_order, version, created_at, updated_at)
+     VALUES ($1, 'arm64-check-course-a', 'ARM64 课程 A', '', 'BEGINNER', 'DRAFT', 0, 1, now(), now())`,
+    [LEARNING_IDS.courseA],
+  );
+  await client.query(
+    `INSERT INTO courses (id, slug, title, description, difficulty, status, sort_order, version, created_at, updated_at)
+     VALUES ($1, 'arm64-check-course-b', 'ARM64 课程 B', '', 'BEGINNER', 'DRAFT', 1, 1, now(), now())`,
+    [LEARNING_IDS.courseB],
+  );
+  await client.query(
+    `INSERT INTO course_sections (id, course_id, title, sort_order, version, created_at, updated_at)
+     VALUES ($1, $2, 'ARM64 分组 A', 0, 1, now(), now()),
+            ($3, $4, 'ARM64 分组 B', 0, 1, now(), now())`,
+    [LEARNING_IDS.sectionA, LEARNING_IDS.courseA, LEARNING_IDS.sectionB, LEARNING_IDS.courseB],
+  );
+  await client.query(
+    `INSERT INTO lessons (id, course_id, section_id, slug, title, content, estimated_minutes, sort_order, status, version, created_at, updated_at)
+     VALUES ($1, $2, $3, 'arm64-check-lesson-a', 'ARM64 章节 A', '', 1, 0, 'DRAFT', 1, now(), now()),
+            ($4, $5, $6, 'arm64-check-lesson-b', 'ARM64 章节 B', '', 1, 0, 'DRAFT', 1, now(), now())`,
+    [
+      LEARNING_IDS.lessonA,
+      LEARNING_IDS.courseA,
+      LEARNING_IDS.sectionA,
+      LEARNING_IDS.lessonB,
+      LEARNING_IDS.courseB,
+      LEARNING_IDS.sectionB,
+    ],
+  );
+  await client.query(
+    `INSERT INTO exercises (id, type, prompt, explanation, status, version, created_at, updated_at)
+     VALUES ($1, 'SINGLE_CHOICE', 'ARM64 习题 A', '', 'DRAFT', 1, now(), now()),
+            ($2, 'TRUE_FALSE', 'ARM64 习题 B', '', 'DRAFT', 1, now(), now())`,
+    [LEARNING_IDS.exerciseA, LEARNING_IDS.exerciseB],
+  );
+  await client.query(
+    `INSERT INTO exercise_choices (id, exercise_id, content, is_correct, sort_order)
+     VALUES (gen_random_uuid(), $1, '正确选项', true, 0),
+            (gen_random_uuid(), $1, '干扰选项', false, 1)`,
+    [LEARNING_IDS.exerciseA],
+  );
+  await client.query(
+    `INSERT INTO lesson_exercises (id, course_id, lesson_id, exercise_id, sort_order, created_at, updated_at)
+     VALUES (gen_random_uuid(), $1, $2, $3, 0, now(), now())`,
+    [LEARNING_IDS.courseA, LEARNING_IDS.lessonA, LEARNING_IDS.exerciseA],
+  );
+  const linked = await client.query("SELECT count(*)::int AS n FROM lesson_exercises WHERE exercise_id = $1", [
+    LEARNING_IDS.exerciseA,
+  ]);
+  if (linked.rows[0].n === 1) {
+    pass("课程章节习题关联写入", "lesson_exercises=1");
+  } else {
+    fail("课程章节习题关联写入", `lesson_exercises=${linked.rows[0].n}`);
+  }
+  await expectReject(
+    "习题跨课程关联被复合外键拒绝",
+    `INSERT INTO lesson_exercises (id, course_id, lesson_id, exercise_id, sort_order, created_at, updated_at)
+     VALUES (gen_random_uuid(), $1, $2, $3, 1, now(), now())`,
+    [LEARNING_IDS.courseB, LEARNING_IDS.lessonA, LEARNING_IDS.exerciseB],
+  );
 
   // 事务回滚
   await client.query("BEGIN");
@@ -187,6 +295,7 @@ try {
   await client.query("DELETE FROM posts WHERE author_id = $1 AND slug <> 'arm64-check-published'", [
     user.rows[0].id,
   ]);
+  await cleanupLearningCheck();
   pass("清理检查数据", "保留 arm64-check-published");
 } catch (error) {
   fail("检查流程异常", error);
