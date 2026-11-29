@@ -1,0 +1,97 @@
+{
+  "format": "synapseai-course/v1",
+  "course": {
+    "contentId": "sample:course:learning-loop",
+    "slug": "sample-learning-loop",
+    "title": "导入器隔离样例（禁止生产导入）",
+    "summary": "仅用于验证课程导入器，不包含正式教材内容。",
+    "description": "这是一份隔离测试样本。它覆盖分组、章节、四类客观题、解析与 dry-run 校验，绝不应导入生产数据库。",
+    "difficulty": "BEGINNER",
+    "sortOrder": 0,
+    "sections": [
+      {
+        "contentId": "sample:section:read",
+        "title": "第一组：阅读与判断",
+        "summary": "验证章节正文、学习目标与判断题。",
+        "lessons": [
+          {
+            "contentId": "sample:lesson:reading",
+            "slug": "sample-reading",
+            "title": "样例章节一：阅读闭环",
+            "summary": "阅读、答题、完成三个动作的隔离样例。",
+            "learningObjectives": "- 理解阅读与完成的区别\n- 知道匿名与登录的差异",
+            "estimatedMinutes": 8,
+            "contentFile": "lessons/01-reading.md",
+            "exercises": [
+              {
+                "contentId": "sample:exercise:single",
+                "type": "SINGLE_CHOICE",
+                "prompt": "在样例规则中，阅读章节后自动视为完成吗？",
+                "explanation": "阅读只更新最近学习时间；必须显式点击“标记本章完成”才写入完成状态。",
+                "choices": [
+                  { "content": "会自动完成", "isCorrect": false },
+                  { "content": "不会，必须手动完成", "isCorrect": true },
+                  { "content": "只有管理员会自动完成", "isCorrect": false }
+                ]
+              },
+              {
+                "contentId": "sample:exercise:boolean",
+                "type": "TRUE_FALSE",
+                "prompt": "匿名访客可以即时答题，但不会写入长期学习记录。",
+                "explanation": "匿名路径保持即时判题；只有登录用户的提交才会持久化答题快照。",
+                "answerBoolean": true
+              }
+            ]
+          }
+        ]
+      },
+      {
+        "contentId": "sample:section:practice",
+        "title": "第二组：选择与填空",
+        "summary": "验证多选、填空与逐题解析。",
+        "lessons": [
+          {
+            "contentId": "sample:lesson:choice",
+            "slug": "sample-choice",
+            "title": "样例章节二：多选题",
+            "summary": "验证多选答案与快照。",
+            "learningObjectives": "- 识别多选判题规则",
+            "estimatedMinutes": 6,
+            "contentFile": "lessons/02-choice.md",
+            "exercises": [
+              {
+                "contentId": "sample:exercise:multiple",
+                "type": "MULTIPLE_CHOICE",
+                "prompt": "哪些内容必须来自同一次提交的数据版本？",
+                "explanation": "判题、题干、选项、标准答案与解析必须来自同一版本，避免改题后旧题面被新答案判定。",
+                "choices": [
+                  { "content": "题干与选项", "isCorrect": true },
+                  { "content": "标准答案与解析", "isCorrect": true },
+                  { "content": "下一次提交的答案", "isCorrect": false }
+                ]
+              }
+            ]
+          },
+          {
+            "contentId": "sample:lesson:fill",
+            "slug": "sample-fill",
+            "title": "样例章节三：填空题",
+            "summary": "验证填空答案规范化与解析。",
+            "learningObjectives": "- 识别幂等提交的作用",
+            "estimatedMinutes": 5,
+            "contentFile": "lessons/03-fill.md",
+            "exercises": [
+              {
+                "contentId": "sample:exercise:fill",
+                "type": "FILL_BLANK",
+                "prompt": "相同用户重复提交同一个 ___ 时，不得产生重复答题记录。",
+                "explanation": "幂等键用于识别同一次提交的重试；服务端返回已有记录而不是新建第二条。",
+                "fillAnswers": ["幂等键", "idempotency key"]
+              }
+            ]
+          }
+        ]
+      }
+    ]
+  }
+}

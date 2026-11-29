@@ -1,15 +1,20 @@
 import Link from "next/link";
 import type { Metadata } from "next";
 import { notFound } from "next/navigation";
-import { ArrowLeft, ArrowRight, BookOpen, Clock3, ListChecks } from "lucide-react";
+import { ArrowLeft, ArrowRight, BookOpen, CheckCircle2, Clock3, ListChecks } from "lucide-react";
 import { cache } from "react";
 import { ArticleEnhancers } from "@/components/public/article-enhancers";
 import { ArticleToc } from "@/components/public/article-toc";
 import { ExercisePlayer, type ExercisePlayerItem } from "@/components/public/exercise-player";
+import { LearningTracker } from "@/components/public/learning-tracker";
+import { LessonCompletionForm } from "@/components/public/lesson-completion-form";
 import { MARKDOWN_LIMITS, MarkdownRenderError, plainTextExcerpt, renderMarkdown } from "@/lib/markdown";
 import type { RenderedMarkdown } from "@/lib/markdown";
 import { slugSchema } from "@/lib/validation";
 import { getPublicLessonPage } from "@/server/learning/service";
+import { getLessonCourseProgress, getLessonProgressState } from "@/server/learning/progress";
+import { getCurrentSession } from "@/server/auth/session";
+import { getCsrfToken } from "@/server/auth/csrf";
 import { listPublicExercisesForLesson, type PublicExercise } from "@/server/exercises/service";
 
 export const dynamic = "force-dynamic";
@@ -125,7 +130,10 @@ export default async function LessonPage({
   const page = await getPage(courseParsed.data, lessonParsed.data);
   if (!page) notFound();
 
-  const exercises = await listPublicExercisesForLesson(page.course.slug, page.lesson.slug);
+  const [exercises, session] = await Promise.all([
+    listPublicExercisesForLesson(page.course.slug, page.lesson.slug),
+    getCurrentSession(),
+  ]);
   const [renderedExercises, rendered] = await Promise.all([
     Promise.all(exercises.map(renderExercise)),
     renderMarkdown(page.lesson.content).catch((error: unknown) => {
@@ -133,6 +141,13 @@ export default async function LessonPage({
       throw error;
     }),
   ]);
+  const [lessonProgress, courseProgress, csrfToken] = session
+    ? await Promise.all([
+        getLessonProgressState(session.user.id, page.lesson.id),
+        getLessonCourseProgress(session.user.id, page.course.id),
+        getCsrfToken(),
+      ])
+    : [{ status: "NOT_STARTED" as const, completedAt: null }, { completedLessons: 0, totalLessons: 0, progress: 0 }, ""];
   const renderFailure = rendered instanceof MarkdownRenderError ? rendered : null;
   const renderedContent: RenderedMarkdown | null = rendered instanceof MarkdownRenderError ? null : rendered;
   const renderFailureMessage =
@@ -173,7 +188,24 @@ export default async function LessonPage({
               <span className="inline-flex items-center gap-1"><BookOpen className="h-3.5 w-3.5" aria-hidden />{page.course.title}</span>
               <span className="inline-flex items-center gap-1"><Clock3 className="h-3.5 w-3.5" aria-hidden />约 {page.lesson.estimatedMinutes} 分钟</span>
               <span className="inline-flex items-center gap-1"><ListChecks className="h-3.5 w-3.5" aria-hidden />{exercises.length} 道章节练习</span>
+              {session ? (
+                <span className="inline-flex items-center gap-1">
+                  <CheckCircle2 className="h-3.5 w-3.5" aria-hidden />
+                  课程已完成 {courseProgress.completedLessons}/{courseProgress.totalLessons}
+                </span>
+              ) : null}
             </div>
+            {session ? (
+              <p className="mt-3 text-[11px] text-[color:var(--muted)]">
+                已登录。学习记录只属于当前账户；阅读会自动更新最近学习，但只有手动点击才会标记完成。
+                <Link href="/learn/me" className="ml-2 text-sky-700 hover:underline dark:text-sky-300">我的学习</Link>
+              </p>
+            ) : (
+              <p className="mt-3 text-[11px] text-[color:var(--muted)]">
+                当前为匿名阅读，问答即时判定但不保存历史。
+                <Link href={`/login?next=${encodeURIComponent(`/learn/${page.course.slug}/${page.lesson.slug}`)}`} className="ml-2 text-sky-700 hover:underline dark:text-sky-300">登录后保存进度</Link>
+              </p>
+            )}
           </header>
 
           {objectives.length > 0 ? (
@@ -198,7 +230,11 @@ export default async function LessonPage({
             </>
           ) : null}
 
-          <ExercisePlayer exercises={renderedExercises} courseSlug={page.course.slug} lessonSlug={page.lesson.slug} />
+          <LearningTracker authenticated={Boolean(session)} courseSlug={page.course.slug} lessonSlug={page.lesson.slug} />
+
+          <ExercisePlayer exercises={renderedExercises} courseSlug={page.course.slug} lessonSlug={page.lesson.slug} authenticated={Boolean(session)} />
+
+          {session ? <LessonCompletionForm status={lessonProgress.status} courseSlug={page.course.slug} lessonSlug={page.lesson.slug} csrfToken={csrfToken} /> : null}
 
           <nav aria-label="章节导航" className="mt-10 grid gap-3 border-t border-[color:var(--border)] pt-5 sm:grid-cols-2">
             {page.previous ? (

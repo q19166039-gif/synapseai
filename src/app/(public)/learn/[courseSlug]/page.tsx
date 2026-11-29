@@ -1,10 +1,12 @@
 import Link from "next/link";
 import type { Metadata } from "next";
 import { notFound } from "next/navigation";
-import { ArrowLeft, ArrowRight, BookOpen, Clock3, Layers3 } from "lucide-react";
+import { ArrowLeft, ArrowRight, BookOpen, CheckCircle2, Clock3, Layers3, PlayCircle } from "lucide-react";
 import { cache } from "react";
 import { CourseDifficultyBadge } from "@/components/admin/course-ui";
 import { getPublicCourseBySlug } from "@/server/courses/service";
+import { getCurrentSession } from "@/server/auth/session";
+import { getCourseLessonProgressMap } from "@/server/learning/progress";
 import { slugSchema } from "@/lib/validation";
 
 export const dynamic = "force-dynamic";
@@ -44,6 +46,14 @@ export default async function CoursePage({ params }: { params: Promise<{ courseS
   if (!course) notFound();
 
   const firstLesson = course.sections[0]?.lessons[0];
+  const session = await getCurrentSession();
+  const lessonIds = course.sections.flatMap((section) => section.lessons.map((lesson) => lesson.id));
+  const progressMap = session ? await getCourseLessonProgressMap(session.user.id, course.id, lessonIds) : new Map();
+  const completedCount = lessonIds.filter((id) => progressMap.get(id)?.status === "COMPLETED").length;
+  const inProgress = course.sections
+    .flatMap((section) => section.lessons)
+    .find((lesson) => progressMap.get(lesson.id)?.status === "IN_PROGRESS");
+  const continueLesson = inProgress ?? firstLesson;
   let lessonIndex = 0;
 
   return (
@@ -69,14 +79,31 @@ export default async function CoursePage({ params }: { params: Promise<{ courseS
             <span className="inline-flex items-center gap-1.5"><BookOpen className="h-4 w-4" aria-hidden />{course.lessonCount} 个章节</span>
             <span className="inline-flex items-center gap-1.5"><Clock3 className="h-4 w-4" aria-hidden />预计 {minutesLabel(course.estimatedMinutes)}</span>
           </div>
-          {firstLesson ? (
+          {continueLesson ? (
             <Link
-              href={`/learn/${course.slug}/${firstLesson.slug}`}
+              href={`/learn/${course.slug}/${continueLesson.slug}`}
               className="mt-6 inline-flex h-10 items-center gap-2 rounded-lg bg-sky-600 px-4 text-sm font-medium text-white hover:bg-sky-500"
             >
-              从第一节开始 <ArrowRight className="h-4 w-4" aria-hidden />
+              {inProgress ? "继续上次学习" : completedCount > 0 && completedCount === lessonIds.length ? "回看第一节" : "从第一节开始"}
+              <ArrowRight className="h-4 w-4" aria-hidden />
             </Link>
           ) : null}
+          {session ? (
+            <div className="mt-5 max-w-sm">
+              <div className="flex items-center justify-between text-[11px] text-[color:var(--muted)]">
+                <span>当前账户完成进度</span>
+                <span>{completedCount}/{lessonIds.length} 节</span>
+              </div>
+              <div className="mt-1.5 h-1.5 overflow-hidden rounded-full bg-[color:var(--border)]">
+                <div className="h-full rounded-full bg-sky-500" style={{ width: `${lessonIds.length ? Math.round((completedCount / lessonIds.length) * 100) : 0}%` }} />
+              </div>
+              <p className="mt-1.5 text-[10px] text-[color:var(--muted)]">新增章节后比例会重算，历史完成记录不会删除。</p>
+            </div>
+          ) : (
+            <p className="mt-4 text-[11px] text-[color:var(--muted)]">
+              匿名可阅读。登录后可保存章节完成进度与错题。
+            </p>
+          )}
         </div>
 
         {course.description.trim() ? (
@@ -108,6 +135,7 @@ export default async function CoursePage({ params }: { params: Promise<{ courseS
                 <ol className="mt-2 divide-y divide-[color:var(--border)] rounded-xl border border-[color:var(--border)] bg-[color:var(--card)]">
                   {section.lessons.map((lesson) => {
                     lessonIndex += 1;
+                    const progress = progressMap.get(lesson.id);
                     return (
                       <li key={lesson.id}>
                         <Link
@@ -121,6 +149,15 @@ export default async function CoursePage({ params }: { params: Promise<{ courseS
                             <span className="block font-medium">{lesson.title}</span>
                             {lesson.summary ? <span className="mt-0.5 block text-xs leading-5 text-[color:var(--muted)]">{lesson.summary}</span> : null}
                           </span>
+                          {progress?.status === "COMPLETED" ? (
+                            <span className="inline-flex shrink-0 items-center gap-1 rounded-full bg-emerald-50 px-2 py-0.5 text-[10px] text-emerald-700 dark:bg-emerald-950/40 dark:text-emerald-300">
+                              <CheckCircle2 className="h-3 w-3" aria-hidden /> 已完成
+                            </span>
+                          ) : progress?.status === "IN_PROGRESS" ? (
+                            <span className="inline-flex shrink-0 items-center gap-1 rounded-full bg-sky-50 px-2 py-0.5 text-[10px] text-sky-700 dark:bg-sky-950/40 dark:text-sky-300">
+                              <PlayCircle className="h-3 w-3" aria-hidden /> 学习中
+                            </span>
+                          ) : null}
                           <span className="shrink-0 text-[10px] text-[color:var(--muted)]">{lesson.estimatedMinutes} 分钟</span>
                           <ArrowRight className="h-3.5 w-3.5 shrink-0 text-[color:var(--muted)]" aria-hidden />
                         </Link>

@@ -28,9 +28,12 @@ model User {
   createdAt     DateTime   @default(now()) @map("created_at") @db.Timestamptz(3)
   updatedAt     DateTime   @updatedAt @map("updated_at") @db.Timestamptz(3)
 
-  sessions  Session[]
-  posts     Post[]
-  auditLogs AuditLog[]
+  sessions         Session[]
+  posts            Post[]
+  auditLogs        AuditLog[]
+  learningProgress LearningProgress[]
+  exerciseAttempts ExerciseAttempt[]
+  wrongAnswers     WrongAnswer[]
 
   @@index([status])
   @@map("users")
@@ -243,9 +246,12 @@ model Lesson {
   updatedAt          DateTime     @updatedAt @map("updated_at") @db.Timestamptz(3)
   publishedAt        DateTime?    @map("published_at") @db.Timestamptz(3)
 
-  course         Course           @relation(fields: [courseId], references: [id], onDelete: Restrict)
-  section        CourseSection    @relation(fields: [courseId, sectionId], references: [courseId, id], onDelete: Restrict)
-  lessonExercises LessonExercise[]
+  course           Course             @relation(fields: [courseId], references: [id], onDelete: Restrict)
+  section          CourseSection      @relation(fields: [courseId, sectionId], references: [courseId, id], onDelete: Restrict)
+  lessonExercises  LessonExercise[]
+  learningProgress LearningProgress[]
+  exerciseAttempts ExerciseAttempt[]
+  wrongAnswers     WrongAnswer[]
 
   @@unique([courseId, slug])
   @@unique([courseId, id])
@@ -286,8 +292,10 @@ model Exercise {
   updatedAt   DateTime       @updatedAt @map("updated_at") @db.Timestamptz(3)
   publishedAt DateTime?      @map("published_at") @db.Timestamptz(3)
 
-  choices     ExerciseChoice[]
-  lessonLinks LessonExercise[]
+  choices      ExerciseChoice[]
+  lessonLinks  LessonExercise[]
+  attempts     ExerciseAttempt[]
+  wrongAnswers WrongAnswer[]
 
   @@index([status, type, updatedAt])
   @@map("exercises")
@@ -328,4 +336,97 @@ model LessonExercise {
   @@index([exerciseId])
   @@index([courseId, lessonId])
   @@map("lesson_exercises")
+}
+
+/// 学习进度状态。未开始不写入数据库；只有学习中与已完成两种持久状态。
+enum LearningProgressStatus {
+  IN_PROGRESS
+  COMPLETED
+}
+
+/// 错题复习状态。已订正表示后续至少答对过一次，但历史错误次数与答题记录不会删除。
+enum WrongAnswerStatus {
+  PENDING
+  CORRECTED
+}
+
+/// 章节学习进度。阅读只更新 lastViewedAt；显式完成后才写入 COMPLETED。
+model LearningProgress {
+  id           String                 @id @default(uuid()) @db.Uuid
+  userId       String                 @map("user_id") @db.Uuid
+  courseId     String                 @map("course_id") @db.Uuid
+  lessonId     String                 @map("lesson_id") @db.Uuid
+  status       LearningProgressStatus @default(IN_PROGRESS)
+  startedAt    DateTime               @default(now()) @map("started_at") @db.Timestamptz(3)
+  lastViewedAt DateTime               @default(now()) @map("last_viewed_at") @db.Timestamptz(3)
+  completedAt  DateTime?              @map("completed_at") @db.Timestamptz(3)
+  createdAt    DateTime               @default(now()) @map("created_at") @db.Timestamptz(3)
+  updatedAt    DateTime               @updatedAt @map("updated_at") @db.Timestamptz(3)
+
+  user   User   @relation(fields: [userId], references: [id], onDelete: Cascade)
+  lesson Lesson @relation(fields: [courseId, lessonId], references: [courseId, id], onDelete: Restrict)
+
+  @@unique([userId, lessonId])
+  @@index([userId, lastViewedAt(sort: Desc)])
+  @@index([courseId, lessonId])
+  @@map("learning_progress")
+}
+
+/// 不可变答题记录。题干、选项、正确答案与解析均为提交时的同一版本快照；
+/// 管理员后续改题不会改变历史成绩。应用账户只允许 INSERT/SELECT。
+model ExerciseAttempt {
+  id                    String   @id @default(uuid()) @db.Uuid
+  userId                String   @map("user_id") @db.Uuid
+  courseId              String   @map("course_id") @db.Uuid
+  lessonId              String   @map("lesson_id") @db.Uuid
+  exerciseId            String   @map("exercise_id") @db.Uuid
+  exerciseVersion       Int      @map("exercise_version")
+  promptSnapshot        String   @map("prompt_snapshot") @db.Text
+  choicesSnapshot       Json     @map("choices_snapshot")
+  submittedAnswer       Json     @map("submitted_answer")
+  correctAnswerSnapshot Json     @map("correct_answer_snapshot")
+  correct               Boolean
+  explanationSnapshot   String   @default("") @map("explanation_snapshot") @db.Text
+  idempotencyKey        String   @map("idempotency_key") @db.VarChar(80)
+  requestHash           String   @map("request_hash") @db.VarChar(64)
+  submittedAt           DateTime @default(now()) @map("submitted_at") @db.Timestamptz(3)
+
+  user             User          @relation(fields: [userId], references: [id], onDelete: Cascade)
+  lesson           Lesson        @relation(fields: [courseId, lessonId], references: [courseId, id], onDelete: Restrict)
+  exercise         Exercise      @relation(fields: [exerciseId], references: [id], onDelete: Restrict)
+  wrongAnswerLinks WrongAnswer[] @relation("WrongAnswerLastAttempt")
+
+  @@unique([userId, idempotencyKey])
+  @@index([userId, submittedAt(sort: Desc)])
+  @@index([userId, courseId, lessonId, submittedAt(sort: Desc)])
+  @@index([exerciseId])
+  @@map("exercise_attempts")
+}
+
+/// 个人错题复习聚合。错误次数只增加；答对后标记 CORRECTED，不清空错误历史。
+model WrongAnswer {
+  id            String            @id @default(uuid()) @db.Uuid
+  userId        String            @map("user_id") @db.Uuid
+  courseId      String            @map("course_id") @db.Uuid
+  lessonId      String            @map("lesson_id") @db.Uuid
+  exerciseId    String            @map("exercise_id") @db.Uuid
+  wrongCount    Int               @default(1) @map("wrong_count")
+  status        WrongAnswerStatus @default(PENDING)
+  firstWrongAt  DateTime          @map("first_wrong_at") @db.Timestamptz(3)
+  lastWrongAt   DateTime          @map("last_wrong_at") @db.Timestamptz(3)
+  lastAttemptAt DateTime          @map("last_attempt_at") @db.Timestamptz(3)
+  correctedAt   DateTime?         @map("corrected_at") @db.Timestamptz(3)
+  lastAttemptId String?           @map("last_attempt_id") @db.Uuid
+  createdAt     DateTime          @default(now()) @map("created_at") @db.Timestamptz(3)
+  updatedAt     DateTime          @updatedAt @map("updated_at") @db.Timestamptz(3)
+
+  user        User             @relation(fields: [userId], references: [id], onDelete: Cascade)
+  lesson      Lesson           @relation(fields: [courseId, lessonId], references: [courseId, id], onDelete: Restrict)
+  exercise    Exercise         @relation(fields: [exerciseId], references: [id], onDelete: Restrict)
+  lastAttempt ExerciseAttempt? @relation("WrongAnswerLastAttempt", fields: [lastAttemptId], references: [id], onDelete: SetNull)
+
+  @@unique([userId, courseId, lessonId, exerciseId])
+  @@index([userId, status, lastWrongAt(sort: Desc)])
+  @@index([exerciseId])
+  @@map("wrong_answers")
 }

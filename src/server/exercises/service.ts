@@ -94,6 +94,36 @@ export interface PublicExercise {
   choices: Array<{ id: string; content: string; sortOrder: number }>;
 }
 
+/** 判题所需的最小一致快照；匿名判题与登录用户持久化共用同一份数据形状。 */
+export interface JudgeableExercise {
+  id: string;
+  type: ExerciseType;
+  version: number;
+  explanation: string;
+  answerData: unknown;
+  choices: Array<{ id: string; content: string; isCorrect: boolean; sortOrder: number }>;
+}
+
+export interface ExerciseEvaluation {
+  correct: boolean;
+  submittedAnswer: Prisma.InputJsonValue;
+  correctAnswerSnapshot: Prisma.InputJsonValue;
+}
+
+export interface ExerciseChoiceSnapshot {
+  id: string;
+  content: string;
+  sortOrder: number;
+}
+
+export function snapshotExerciseChoices(exercise: JudgeableExercise): ExerciseChoiceSnapshot[] {
+  return exercise.choices.map((choice) => ({
+    id: choice.id,
+    content: choice.content,
+    sortOrder: choice.sortOrder,
+  }));
+}
+
 export interface JudgeResult {
   correct: boolean;
   explanationHtml: string | null;
@@ -120,7 +150,7 @@ function normalizedFillAnswers(values: string[]): string[] {
   return Array.from(new Set(values.map(normalizeFillAnswer).filter(Boolean)));
 }
 
-function buildAnswerData(input: {
+export function buildAnswerData(input: {
   type: ExerciseType;
   answerBoolean?: boolean;
   fillAnswers?: string[];
@@ -724,13 +754,88 @@ export async function listPublicExercisesForLesson(courseSlug: string, lessonSlu
 }
 
 export class JudgeError extends Error {
-  readonly code: "VALIDATION" | "NOT_FOUND";
+  readonly code: "VALIDATION" | "NOT_FOUND" | "CONFLICT";
+  readonly currentVersion?: number;
 
-  constructor(code: "VALIDATION" | "NOT_FOUND", message: string) {
+  constructor(code: "VALIDATION" | "NOT_FOUND" | "CONFLICT", message: string, currentVersion?: number) {
     super(message);
     this.name = "JudgeError";
     this.code = code;
+    this.currentVersion = currentVersion;
   }
+}
+
+/**
+ * 服务器唯一判题实现：匿名即时判题与登录用户持久化都调用本函数。
+ * 返回值同时包含用户答案与当次正确答案快照，调用方不得自行推断正确性。
+ */
+export function evaluateExerciseAnswer(
+  exercise: JudgeableExercise,
+  input: JudgeExerciseInput,
+): ExerciseEvaluation {
+  const choiceSnapshot = (choice: { id: string; content: string; sortOrder: number }) => ({
+    id: choice.id,
+    content: choice.content,
+    sortOrder: choice.sortOrder,
+  });
+
+  if (exercise.type === ExerciseType.SINGLE_CHOICE) {
+    if (!input.choiceId) throw new JudgeError("VALIDATION", "请选择一个选项");
+    const choice = exercise.choices.find((item) => item.id === input.choiceId);
+    if (!choice) throw new JudgeError("VALIDATION", "选项不属于当前习题");
+    const correctChoice = exercise.choices.find((item) => item.isCorrect);
+    return {
+      correct: choice.isCorrect,
+      submittedAnswer: { kind: "single", choice: choiceSnapshot(choice) },
+      correctAnswerSnapshot: {
+        kind: "single",
+        choice: correctChoice ? choiceSnapshot(correctChoice) : null,
+      },
+    };
+  }
+
+  if (exercise.type === ExerciseType.MULTIPLE_CHOICE) {
+    if (!input.choiceIds) throw new JudgeError("VALIDATION", "请选择答案");
+    const selectedIds = Array.from(new Set(input.choiceIds));
+    if (selectedIds.some((id) => !exercise.choices.some((choice) => choice.id === id))) {
+      throw new JudgeError("VALIDATION", "选项不属于当前习题");
+    }
+    const correctChoices = exercise.choices.filter((choice) => choice.isCorrect);
+    const selectedChoices = exercise.choices.filter((choice) => selectedIds.includes(choice.id));
+    const correct =
+      selectedChoices.length === correctChoices.length &&
+      correctChoices.every((choice) => selectedIds.includes(choice.id));
+    return {
+      correct,
+      submittedAnswer: { kind: "multiple", choices: selectedChoices.map(choiceSnapshot) },
+      correctAnswerSnapshot: { kind: "multiple", choices: correctChoices.map(choiceSnapshot) },
+    };
+  }
+
+  if (exercise.type === ExerciseType.TRUE_FALSE) {
+    if (typeof input.boolean !== "boolean") throw new JudgeError("VALIDATION", "请选择正确或错误");
+    const answer = readAnswerData(exercise.answerData);
+    return {
+      correct: answer?.kind === "boolean" && input.boolean === answer.value,
+      submittedAnswer: { kind: "boolean", value: input.boolean },
+      correctAnswerSnapshot: {
+        kind: "boolean",
+        value: answer?.kind === "boolean" ? answer.value : null,
+      },
+    };
+  }
+
+  if (typeof input.text !== "string") throw new JudgeError("VALIDATION", "请输入答案");
+  const answer = readAnswerData(exercise.answerData);
+  const submitted = normalizeFillAnswer(input.text);
+  return {
+    correct: answer?.kind === "fill" && submitted.length > 0 && answer.answers.includes(submitted),
+    submittedAnswer: { kind: "fill", text: input.text, normalizedText: submitted },
+    correctAnswerSnapshot: {
+      kind: "fill",
+      answers: answer?.kind === "fill" ? answer.answers : [],
+    },
+  };
 }
 
 export async function judgeExercise(exerciseId: string, input: JudgeExerciseInput): Promise<JudgeResult> {
@@ -754,35 +859,18 @@ export async function judgeExercise(exerciseId: string, input: JudgeExerciseInpu
       version: true,
       explanation: true,
       answerData: true,
-      choices: { select: { id: true, isCorrect: true, content: true } },
+      choices: {
+        orderBy: [{ sortOrder: "asc" }, { id: "asc" }],
+        select: { id: true, isCorrect: true, content: true, sortOrder: true },
+      },
     },
   });
   if (!exercise) throw new JudgeError("NOT_FOUND", "习题不存在或不可公开访问");
-
-  let correct = false;
-  if (exercise.type === ExerciseType.SINGLE_CHOICE) {
-    if (!input.choiceId) throw new JudgeError("VALIDATION", "请选择一个选项");
-    const choice = exercise.choices.find((item) => item.id === input.choiceId);
-    if (!choice) throw new JudgeError("VALIDATION", "选项不属于当前习题");
-    correct = choice.isCorrect;
-  } else if (exercise.type === ExerciseType.MULTIPLE_CHOICE) {
-    if (!input.choiceIds) throw new JudgeError("VALIDATION", "请选择答案");
-    const selected = Array.from(new Set(input.choiceIds));
-    if (selected.some((id) => !exercise.choices.some((choice) => choice.id === id))) {
-      throw new JudgeError("VALIDATION", "选项不属于当前习题");
-    }
-    const correctIds = exercise.choices.filter((choice) => choice.isCorrect).map((choice) => choice.id);
-    correct = selected.length === correctIds.length && selected.every((id) => correctIds.includes(id));
-  } else if (exercise.type === ExerciseType.TRUE_FALSE) {
-    if (typeof input.boolean !== "boolean") throw new JudgeError("VALIDATION", "请选择正确或错误");
-    const answer = readAnswerData(exercise.answerData);
-    correct = answer?.kind === "boolean" && input.boolean === answer.value;
-  } else {
-    if (typeof input.text !== "string") throw new JudgeError("VALIDATION", "请输入答案");
-    const answer = readAnswerData(exercise.answerData);
-    const submitted = normalizeFillAnswer(input.text);
-    correct = answer?.kind === "fill" && submitted.length > 0 && answer.answers.includes(submitted);
+  if (input.expectedVersion !== undefined && input.expectedVersion !== exercise.version) {
+    throw new JudgeError("CONFLICT", "题面已更新，请刷新后重新作答", exercise.version);
   }
+
+  const evaluation = evaluateExerciseAnswer(exercise, input);
 
   let explanationHtml: string | null = null;
   if (exercise.explanation.trim()) {
@@ -794,7 +882,7 @@ export async function judgeExercise(exerciseId: string, input: JudgeExerciseInpu
   }
 
   return {
-    correct,
+    correct: evaluation.correct,
     explanationHtml,
     exerciseId: exercise.id,
     version: exercise.version,

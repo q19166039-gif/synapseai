@@ -120,6 +120,59 @@ async function main() {
   const counted = await prisma.post.count({ where: { authorId: user.id } });
   ok("业务表 CRUD（用户/文章/标签/关联/课程/分组/章节/习题/选项）", `posts=${counted} lessons=${lesson.id ? 1 : 0} links=${link.id ? 1 : 0}`);
 
+  // 0005：学习进度/答题记录/错题权限
+  const progress = await prisma.learningProgress.create({
+    data: { userId: user.id, courseId: course.id, lessonId: lesson.id, lastViewedAt: new Date() },
+    select: { id: true },
+  });
+  await prisma.learningProgress.update({
+    where: { id: progress.id },
+    data: { status: "COMPLETED", completedAt: new Date() },
+  });
+  const attempt = await prisma.exerciseAttempt.create({
+    data: {
+      userId: user.id,
+      courseId: course.id,
+      lessonId: lesson.id,
+      exerciseId: exercise.id,
+      exerciseVersion: 1,
+      promptSnapshot: "权限校验快照",
+      choicesSnapshot: [],
+      submittedAnswer: { kind: "single", choice: { id: "A", content: "A", sortOrder: 0 } },
+      correctAnswerSnapshot: { kind: "single", choice: { id: "A", content: "A", sortOrder: 0 } },
+      correct: false,
+      explanationSnapshot: "权限校验解析",
+      idempotencyKey: `roles-check-${suffix}`,
+      requestHash: "a".repeat(64),
+      submittedAt: new Date(),
+    },
+    select: { id: true },
+  });
+  const wrong = await prisma.wrongAnswer.create({
+    data: {
+      userId: user.id,
+      courseId: course.id,
+      lessonId: lesson.id,
+      exerciseId: exercise.id,
+      wrongCount: 1,
+      status: "PENDING",
+      firstWrongAt: new Date(),
+      lastWrongAt: new Date(),
+      lastAttemptAt: new Date(),
+      lastAttemptId: attempt.id,
+    },
+    select: { id: true },
+  });
+  await prisma.wrongAnswer.update({ where: { id: wrong.id }, data: { status: "CORRECTED", correctedAt: new Date() } });
+  ok("学习进度/答题/错题可插入与更新（attempt 只允许 INSERT/SELECT）");
+
+  await expectDenied("答题记录不可 UPDATE（历史快照不可变）", () =>
+    prisma.exerciseAttempt.update({ where: { id: attempt.id }, data: { correct: true } }),
+  );
+  await expectDenied("答题记录不可 DELETE", () => prisma.exerciseAttempt.deleteMany({ where: { id: attempt.id } }));
+  await expectDenied("学习进度不可 DELETE", () => prisma.learningProgress.deleteMany({ where: { id: progress.id } }));
+  await expectDenied("错题记录不可 DELETE", () => prisma.wrongAnswer.deleteMany({ where: { id: wrong.id } }));
+
   // C01：应用账户直接尝试跨课程关联，必须由复合外键拒绝，不能依赖服务层。
   try {
     await prisma.lesson.create({
@@ -171,6 +224,10 @@ async function main() {
   await expectDenied("无 DDL 权限", () => prisma.$executeRawUnsafe("CREATE TABLE should_not_exist(id int)"));
 
   await prisma.postTag.deleteMany({ where: { postId: post.id } });
+  await prisma.post.delete({ where: { id: post.id } });
+  await prisma.tag.delete({ where: { id: tag.id } });
+  // 学习数据由用户删除的数据库级联清理；应用账户本身没有 DELETE 权限。
+  await prisma.user.delete({ where: { id: user.id } });
   await prisma.lessonExercise.deleteMany({ where: { exerciseId: exercise.id } });
   await prisma.exerciseChoice.deleteMany({ where: { exerciseId: exercise.id } });
   await prisma.exercise.delete({ where: { id: exercise.id } });
@@ -179,10 +236,7 @@ async function main() {
   await prisma.courseSection.delete({ where: { id: otherSection.id } });
   await prisma.course.delete({ where: { id: course.id } });
   await prisma.course.delete({ where: { id: otherCourse.id } });
-  await prisma.post.delete({ where: { id: post.id } });
-  await prisma.user.delete({ where: { id: user.id } });
-  await prisma.tag.delete({ where: { id: tag.id } });
-  ok("清理检查数据");
+  ok("清理检查数据（学习记录经用户级联清理）");
 }
 
 async function run() {

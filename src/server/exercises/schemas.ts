@@ -66,6 +66,7 @@ export const lessonExerciseRemoveInputSchema = z.object({
 export const judgeExerciseInputSchema = z.object({
   courseSlug: z.string().trim().min(1).max(160),
   lessonSlug: z.string().trim().min(1).max(160),
+  expectedVersion: z.coerce.number().int().min(1).optional(),
   choiceId: z.string().uuid().optional(),
   choiceIds: z.array(z.string().uuid()).max(MAX_CHOICES).optional(),
   boolean: z.boolean().optional(),
@@ -75,6 +76,12 @@ export const judgeExerciseInputSchema = z.object({
 export const judgeRequestSchema = z.object({
   exerciseId: uuid,
 }).merge(judgeExerciseInputSchema);
+
+const idempotencyKeySchema = z.string().uuid("幂等键格式不正确");
+export const authenticatedJudgeRequestSchema = judgeRequestSchema.extend({
+  expectedVersion: z.coerce.number().int().min(1),
+  idempotencyKey: idempotencyKeySchema,
+});
 
 export type ExerciseCreateInput = z.infer<typeof exerciseCreateInputSchema>;
 export type ExerciseUpdateInput = z.infer<typeof exerciseUpdateInputSchema>;

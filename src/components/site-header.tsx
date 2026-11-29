@@ -6,6 +6,7 @@ const nav = [
   { href: "/posts", label: "文章" },
   { href: "/categories", label: "分类" },
   { href: "/tags", label: "标签" },
+  { href: "/learn/me", label: "我的学习" },
 ];
 
 export function SiteHeader() {

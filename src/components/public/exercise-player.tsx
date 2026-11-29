@@ -1,13 +1,31 @@
 "use client";
 
-import { useState } from "react";
+import Link from "next/link";
+import { useRef, useState } from "react";
 import { CheckCircle2, RotateCcw, Send, XCircle } from "lucide-react";
 import type { PublicExercise } from "@/server/exercises/service";
 import { EXERCISE_TYPE_LABELS } from "@/lib/exercise-labels";
 import { cn } from "@/lib/utils";
 
 type ExerciseAnswer = string | boolean | string[];
-type Feedback = { correct: boolean; explanationHtml: string | null } | { error: string };
+type Feedback =
+  | {
+      correct: boolean;
+      explanationHtml: string | null;
+      persisted: boolean;
+      authenticated: boolean;
+      replayed: boolean;
+    }
+  | { error: string };
+
+function newIdempotencyKey(): string {
+  if (typeof crypto.randomUUID === "function") return crypto.randomUUID();
+  const bytes = crypto.getRandomValues(new Uint8Array(16));
+  bytes[6] = (bytes[6]! & 0x0f) | 0x40;
+  bytes[8] = (bytes[8]! & 0x3f) | 0x80;
+  const hex = Array.from(bytes, (value) => value.toString(16).padStart(2, "0")).join("");
+  return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-${hex.slice(12, 16)}-${hex.slice(16, 20)}-${hex.slice(20)}`;
+}
 
 export interface ExercisePlayerItem extends PublicExercise {
   promptHtml: string;
@@ -42,20 +60,24 @@ export function ExercisePlayer({
   exercises,
   courseSlug,
   lessonSlug,
+  authenticated,
 }: {
   exercises: ExercisePlayerItem[];
   courseSlug: string;
   lessonSlug: string;
+  authenticated: boolean;
 }) {
   const [answers, setAnswers] = useState<Record<string, ExerciseAnswer | undefined>>({});
   const [feedback, setFeedback] = useState<Record<string, Feedback | undefined>>({});
   const [busy, setBusy] = useState<Record<string, boolean | undefined>>({});
+  const idempotencyKeys = useRef<Record<string, string | undefined>>({});
 
   if (exercises.length === 0) return null;
 
   const setAnswer = (id: string, value: ExerciseAnswer) => {
     setAnswers((current) => ({ ...current, [id]: value }));
-    // 选择改变后旧结果失效，避免页面显示与当前选择不一致。
+    // 答案改变后旧结果与幂等键都失效，下一次提交必须产生新记录。
+    idempotencyKeys.current[id] = undefined;
     setFeedback((current) => ({ ...current, [id]: undefined }));
   };
 
@@ -65,6 +87,8 @@ export function ExercisePlayer({
       setFeedback((current) => ({ ...current, [exercise.id]: { error: "请先完成作答。" } }));
       return;
     }
+    const idempotencyKey = idempotencyKeys.current[exercise.id] ?? newIdempotencyKey();
+    idempotencyKeys.current[exercise.id] = idempotencyKey;
     setBusy((current) => ({ ...current, [exercise.id]: true }));
     setFeedback((current) => ({ ...current, [exercise.id]: undefined }));
     try {
@@ -75,27 +99,46 @@ export function ExercisePlayer({
         body: JSON.stringify({
           courseSlug,
           lessonSlug,
+          expectedVersion: exercise.version,
+          idempotencyKey,
           ...answerPayload(exercise.type, answer as ExerciseAnswer),
         }),
       });
       const payload = (await response.json().catch(() => null)) as
-        | { ok: true; correct: boolean; explanationHtml: string | null }
-        | { ok: false; error?: string }
+        | {
+            ok: true;
+            authenticated: boolean;
+            persisted: boolean;
+            replayed: boolean;
+            correct: boolean;
+            explanationHtml: string | null;
+          }
+        | { ok: false; error?: string; currentVersion?: number }
         | null;
       if (!response.ok || !payload || payload.ok !== true) {
+        const serverError = payload && payload.ok === false ? payload.error : undefined;
         const message =
-          response.status === 429
-            ? "提交过于频繁，请稍后再试。"
-            : response.status === 404
-              ? "这道题已下线或不属于当前章节。"
-              : "提交失败，请稍后重试。";
+          response.status === 409 && serverError === "VERSION_CONFLICT"
+            ? "题面已更新，请刷新页面后按当前版本重新作答。"
+            : response.status === 429
+              ? "提交过于频繁，请稍后再试。"
+              : response.status === 404
+                ? "这道题已下线、已归档或不属于当前章节。"
+                : "提交失败，请稍后重试。";
         setFeedback((current) => ({ ...current, [exercise.id]: { error: message } }));
         return;
       }
       setFeedback((current) => ({
         ...current,
-        [exercise.id]: { correct: payload.correct, explanationHtml: payload.explanationHtml },
+        [exercise.id]: {
+          correct: payload.correct,
+          explanationHtml: payload.explanationHtml,
+          persisted: payload.persisted,
+          authenticated: payload.authenticated,
+          replayed: payload.replayed,
+        },
       }));
+      if (payload.persisted) idempotencyKeys.current[exercise.id] = undefined;
     } catch {
       setFeedback((current) => ({ ...current, [exercise.id]: { error: "网络异常，请稍后重试。" } }));
     } finally {
@@ -109,7 +152,11 @@ export function ExercisePlayer({
         <div>
           <p className="text-xs font-medium uppercase tracking-[0.16em] text-[color:var(--muted)]">Practice</p>
           <h2 id="exercises-title" className="mt-1 text-2xl font-semibold tracking-tight">章节练习</h2>
-          <p className="mt-1 text-xs leading-5 text-[color:var(--muted)]">即时判题，不保存历史成绩；可以先阅读、再反复练习。</p>
+          <p className="mt-1 text-xs leading-5 text-[color:var(--muted)]">
+            {authenticated
+              ? "即时判题并保存到个人学习记录；历史答案不会被后续改题覆盖。"
+              : "即时判题，不保存长期答题记录；登录后作答可保存成绩和错题。"}
+          </p>
         </div>
         <span className="rounded-full border border-[color:var(--border)] px-2.5 py-1 text-[10px] text-[color:var(--muted)]">
           {exercises.length} 道题
@@ -123,7 +170,7 @@ export function ExercisePlayer({
           const isBusy = Boolean(busy[exercise.id]);
           const inputName = `exercise-${exercise.id}`;
           return (
-            <article key={exercise.id} className="rounded-xl border border-[color:var(--border)] bg-[color:var(--card)] p-4 sm:p-5">
+            <article key={exercise.id} id={`exercise-${exercise.id}`} className="rounded-xl border border-[color:var(--border)] bg-[color:var(--card)] p-4 sm:p-5">
               <form
                 onSubmit={(event) => {
                   event.preventDefault();
@@ -304,6 +351,15 @@ export function ExercisePlayer({
                       {result.explanationHtml ? (
                         <div className="article-body mt-2 text-xs leading-6" dangerouslySetInnerHTML={{ __html: result.explanationHtml }} />
                       ) : null}
+                      <p className="mt-2 text-[10px] text-[color:var(--muted)]">
+                        {result.persisted
+                          ? result.replayed
+                            ? "本次作答此前已保存，服务器返回了同一记录。"
+                            : "已保存到个人学习记录。"
+                          : result.authenticated
+                            ? "本次结果未写入长期记录。"
+                            : "匿名作答不保存；登录后可积累错题与首次正确率。"}
+                      </p>
                     </div>
                   ) : null}
                 </div>
@@ -313,7 +369,12 @@ export function ExercisePlayer({
         })}
       </div>
       <p className="mt-4 text-[10px] leading-5 text-[color:var(--muted)]">
-        即时判题由服务端校验，浏览器只获得本次正确/错误与解析；不会预加载完整答案。当前不保存答题历史。
+        判题与历史快照均由服务端生成，浏览器只获得本次正确/错误与解析。{authenticated ? "登录用户可查看" : "登录后可查看"}
+        {" "}
+        <Link href="/learn/me" className="text-sky-700 hover:underline dark:text-sky-300">个人学习中心</Link>
+        与
+        {" "}
+        <Link href="/learn/me/wrong-answers" className="text-sky-700 hover:underline dark:text-sky-300">错题本</Link>。
       </p>
     </section>
   );

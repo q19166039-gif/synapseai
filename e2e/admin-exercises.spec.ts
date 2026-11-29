@@ -1,3 +1,4 @@
+import { randomUUID } from "node:crypto";
 import { mkdirSync } from "node:fs";
 import { expect, test, type Page } from "@playwright/test";
 import { loginAsAdmin } from "./helpers/admin-auth";
@@ -124,7 +125,13 @@ test("已发布习题显式更新、列表筛选、归档与公开隐藏", async
   await page.getByRole("button", { name: "切换到浅色主题" }).click();
   const response = await page.request.post(`/api/exercises/${exerciseId}/check`, {
     headers: { origin: new URL(page.url()).origin },
-    data: { courseSlug: "e2e-learn-course", lessonSlug: "e2e-learn-lesson-one", choiceId: "00000000-0000-4000-8000-000000000501" },
+    data: {
+      courseSlug: "e2e-learn-course",
+      lessonSlug: "e2e-learn-lesson-one",
+      choiceId: "00000000-0000-4000-8000-000000000501",
+      expectedVersion: 1,
+      idempotencyKey: randomUUID(),
+    },
   });
   expect(response.status()).toBe(404);
 
