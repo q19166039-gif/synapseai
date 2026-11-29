@@ -221,7 +221,7 @@ src/
 | 全量 Playwright E2E | **57/57 通过** | 含文章、认证、CSP、Mermaid、课程与第一阶段全部回归 |
 | 应用账户权限检查 | **9/9 通过** | 真实 PostgreSQL，应用账户连接 |
 | `next build` | **通过** | standalone 构建；仅既有 workspace root / 多 lockfile 警告 |
-| 完整 GitHub CI | **待运行** | 最终 HEAD push 后补充 CI URL 与 job 结果 |
+| 完整 GitHub CI | **12 个执行 job 全部成功，1 个发布 job skipped** | 代码提交 `864ff94` 的 run [46263782354](https://github.com/q19166039-gif/synapseai/actions/runs/46263782354)；文档补充提交后由 PR checks 重新跑同一 pipeline，以 PR 最新 checks 为准 |
 
 认证 E2E 曾在全量运行中偶发 CSRF 校验失败：用例每次清空全部 Cookie 后重新打开登录页，整套运行时登录页重建 CSRF Cookie 与隐藏字段偶发错位。已把该用例改为只清除会话 Cookie、保留 CSRF 双提交 Cookie；单独 `auth.spec.ts` 12/12，全量 57/57 通过。该修改只影响测试隔离，不改变生产 CSRF 实现。
 
@@ -257,7 +257,7 @@ src/
 
 ## 13. PR 与 CI
 
-- PR：待创建（创建后补充 URL）
-- CI：待最终 HEAD push 后运行（创建后补充 run URL 与 job 结论）
+- PR：<https://github.com/q19166039-gif/synapseai/pull/17>
+- 代码提交 CI：run [46263782354](https://github.com/q19166039-gif/synapseai/actions/runs/46263782354)，12 个执行 job 全部成功，发布 job 按 PR 阶段跳过
 - 交付状态：**未合并、未部署，等待 ChatGPT 独立源码审查**
 </content>
