@@ -17,7 +17,6 @@ const choiceSchema = z.object({
   // 草稿允许空选项；发布前由服务层校验题干与正确答案完整性。
   content: z.string().trim().max(500, "选项不能超过 500 个字符"),
   isCorrect: z.boolean().default(false),
-  sortOrder: z.coerce.number().int("选项排序必须是整数").min(0).max(2_147_483_647).optional(),
 });
 
 const choicesSchema = z.array(choiceSchema).max(MAX_CHOICES, `最多 ${MAX_CHOICES} 个选项`).default([]);

@@ -214,23 +214,102 @@ async function validateForPublish(tx: Prisma.TransactionClient, exerciseId: stri
   }
 }
 
-async function rebuildChoices(
+const MAX_CHOICE_SORT_BASE = 2_147_000_000;
+
+interface ChoiceWrite {
+  id?: string;
+  content: string;
+  isCorrect: boolean;
+}
+
+/**
+ * 按“当前提交的完整选项列表”同步选项，而不是全量删除重建。
+ *
+ * - 传入已有 id：必须是本题选项，保留原 UUID，并在原行更新内容/正确答案/顺序；
+ * - 未传 id：视为新增，由数据库分配新 UUID；
+ * - 已有选项不在提交列表中：视为显式删除，只删除这些行；
+ * - 数组顺序是唯一排序来源，避免客户端伪造 sortOrder 造成空洞或重复。
+ *
+ * 唯一索引 (exercise_id, sort_order) 是即时约束，因此先把保留项移到
+ * 当前最大排序之后的临时区间，再删除、写回最终顺序。整个同步在调用方的
+ * 习题事务内执行；已发布习题仍只能通过显式保存进入这里。
+ */
+async function syncChoices(
   tx: Prisma.TransactionClient,
   exerciseId: string,
   type: ExerciseType,
-  choices: Array<{ content: string; isCorrect: boolean }>,
+  choices: ChoiceWrite[],
 ): Promise<void> {
-  await tx.exerciseChoice.deleteMany({ where: { exerciseId } });
-  if (type !== ExerciseType.SINGLE_CHOICE && type !== ExerciseType.MULTIPLE_CHOICE) return;
-  if (choices.length === 0) return;
-  await tx.exerciseChoice.createMany({
-    data: choices.map((choice, index) => ({
-      exerciseId,
-      content: choice.content.trim(),
-      isCorrect: choice.isCorrect,
-      sortOrder: index,
-    })),
+  const existing = await tx.exerciseChoice.findMany({
+    where: { exerciseId },
+    orderBy: [{ sortOrder: "asc" }, { id: "asc" }],
+    select: { id: true, sortOrder: true },
   });
+
+  if (type !== ExerciseType.SINGLE_CHOICE && type !== ExerciseType.MULTIPLE_CHOICE) {
+    if (existing.length) await tx.exerciseChoice.deleteMany({ where: { exerciseId } });
+    return;
+  }
+
+  if (choices.length === 0) {
+    if (existing.length) await tx.exerciseChoice.deleteMany({ where: { exerciseId } });
+    return;
+  }
+
+  const existingById = new Map(existing.map((choice) => [choice.id, choice]));
+  const referencedIds = new Set<string>();
+  for (const choice of choices) {
+    if (!choice.id) continue;
+    if (referencedIds.has(choice.id)) {
+      throw new ExerciseError("VALIDATION", "同一选项 ID 不能重复提交", "choices");
+    }
+    if (!existingById.has(choice.id)) {
+      throw new ExerciseError("VALIDATION", "选项不属于当前习题", "choices");
+    }
+    referencedIds.add(choice.id);
+  }
+
+  const kept = existing.filter((choice) => referencedIds.has(choice.id));
+  const deleted = existing.filter((choice) => !referencedIds.has(choice.id));
+  const maxSortOrder = existing.reduce((max, choice) => Math.max(max, choice.sortOrder), -1);
+  const tempBase = Math.max(maxSortOrder, choices.length) + 1;
+  if (tempBase > MAX_CHOICE_SORT_BASE) {
+    throw new ExerciseError("CONFLICT", "选项排序空间已耗尽，请联系管理员处理");
+  }
+
+  // 先把保留项移出原排序槽，避免交换顺序时触发即时唯一约束。
+  for (const [index, choice] of kept.entries()) {
+    await tx.exerciseChoice.update({
+      where: { id: choice.id },
+      data: { sortOrder: tempBase + index },
+    });
+  }
+
+  if (deleted.length) {
+    await tx.exerciseChoice.deleteMany({ where: { id: { in: deleted.map((choice) => choice.id) } } });
+  }
+
+  for (const [index, choice] of choices.entries()) {
+    if (choice.id) {
+      await tx.exerciseChoice.update({
+        where: { id: choice.id },
+        data: {
+          content: choice.content.trim(),
+          isCorrect: choice.isCorrect,
+          sortOrder: index,
+        },
+      });
+    } else {
+      await tx.exerciseChoice.create({
+        data: {
+          exerciseId,
+          content: choice.content.trim(),
+          isCorrect: choice.isCorrect,
+          sortOrder: index,
+        },
+      });
+    }
+  }
 }
 
 export async function getAdminExerciseStats(): Promise<AdminExerciseStats> {
@@ -401,7 +480,7 @@ export async function createExercise(input: ExerciseCreateInput, actor: Actor) {
       },
       select: { id: true, status: true, version: true, updatedAt: true },
     });
-    await rebuildChoices(tx, exercise.id, input.type, input.type === ExerciseType.SINGLE_CHOICE || input.type === ExerciseType.MULTIPLE_CHOICE ? input.choices : []);
+    await syncChoices(tx, exercise.id, input.type, input.type === ExerciseType.SINGLE_CHOICE || input.type === ExerciseType.MULTIPLE_CHOICE ? input.choices : []);
     await audit(tx, "exercise.create", "exercise", exercise.id, actor, {
       type: input.type,
       choiceCount: input.choices.length,
@@ -437,7 +516,7 @@ export async function updateExercise(input: ExerciseUpdateInput, actor: Actor) {
         version: current.version + 1,
       },
     });
-    await rebuildChoices(tx, current.id, input.type, input.type === ExerciseType.SINGLE_CHOICE || input.type === ExerciseType.MULTIPLE_CHOICE ? input.choices : []);
+    await syncChoices(tx, current.id, input.type, input.type === ExerciseType.SINGLE_CHOICE || input.type === ExerciseType.MULTIPLE_CHOICE ? input.choices : []);
     await audit(tx, "exercise.update", "exercise", current.id, actor, {
       type: input.type,
       status: current.status,
@@ -476,17 +555,63 @@ export async function transitionExercise(input: ExerciseTransitionInput, actor: 
   return result;
 }
 
+const MAX_LESSON_EXERCISE_SORT = 2_147_000_000;
+
+/**
+ * 章节-习题关联的统一锁顺序：lesson → exercise → lesson_exercise。
+ *
+ * 新增、移除、排序都先锁章节行，把同一章节内的关联变更串行化；涉及习题实体时
+ * 再锁习题行，最后锁关联行。这样既避免两个并发新增算出相同 sortOrder，也避免
+ * “新增持章节等习题、移除持关联等章节”的交叉死锁。所有锁都在调用方事务内。
+ */
+async function lockLesson(
+  tx: Prisma.TransactionClient,
+  lessonId: string,
+  courseId?: string,
+): Promise<{ id: string; courseId: string }> {
+  const rows = courseId
+    ? await tx.$queryRaw<Array<{ id: string; courseId: string }>>`
+        SELECT id, course_id AS "courseId" FROM lessons
+        WHERE id = ${lessonId}::uuid AND course_id = ${courseId}::uuid
+        FOR UPDATE
+      `
+    : await tx.$queryRaw<Array<{ id: string; courseId: string }>>`
+        SELECT id, course_id AS "courseId" FROM lessons
+        WHERE id = ${lessonId}::uuid
+        FOR UPDATE
+      `;
+  if (!rows[0]) throw new ExerciseError("NOT_FOUND", "章节不存在，或不属于该课程");
+  return rows[0];
+}
+
+async function lockExerciseReference(tx: Prisma.TransactionClient, exerciseId: string): Promise<void> {
+  const rows = await tx.$queryRaw<Array<{ id: string }>>`
+    SELECT id FROM exercises WHERE id = ${exerciseId}::uuid FOR KEY SHARE
+  `;
+  if (!rows[0]) throw new ExerciseError("NOT_FOUND", "习题不存在");
+}
+
+async function lockLessonExercise(
+  tx: Prisma.TransactionClient,
+  id: string,
+  lessonId: string,
+): Promise<{ id: string; courseId: string; lessonId: string; exerciseId: string; sortOrder: number }> {
+  const rows = await tx.$queryRaw<Array<{ id: string; courseId: string; lessonId: string; exerciseId: string; sortOrder: number }>>`
+    SELECT id, course_id AS "courseId", lesson_id AS "lessonId", exercise_id AS "exerciseId", sort_order AS "sortOrder"
+    FROM lesson_exercises
+    WHERE id = ${id}::uuid AND lesson_id = ${lessonId}::uuid
+    FOR UPDATE
+  `;
+  if (!rows[0]) throw new ExerciseError("NOT_FOUND", "习题关联不存在");
+  return rows[0];
+}
+
 export async function addLessonExercise(input: LessonExerciseInput, actor: Actor) {
   return getPrisma().$transaction(async (tx) => {
-    const lesson = await tx.lesson.findFirst({
-      where: { id: input.lessonId, courseId: input.courseId },
-      select: { id: true, courseId: true, title: true },
-    });
-    if (!lesson) throw new ExerciseError("NOT_FOUND", "章节不存在，或不属于该课程");
-    const exercise = await tx.exercise.findUnique({ where: { id: input.exerciseId }, select: { id: true } });
-    if (!exercise) throw new ExerciseError("NOT_FOUND", "习题不存在");
+    const lesson = await lockLesson(tx, input.lessonId, input.courseId);
+    await lockExerciseReference(tx, input.exerciseId);
     const existing = await tx.lessonExercise.findUnique({
-      where: { lessonId_exerciseId: { lessonId: lesson.id, exerciseId: exercise.id } },
+      where: { lessonId_exerciseId: { lessonId: lesson.id, exerciseId: input.exerciseId } },
     });
     if (existing) throw new ExerciseError("CONFLICT", "该习题已经关联到这个章节");
 
@@ -496,14 +621,17 @@ export async function addLessonExercise(input: LessonExerciseInput, actor: Actor
       select: { sortOrder: true },
     });
     const sortOrder = (last?.sortOrder ?? -1) + 1;
+    if (sortOrder > MAX_LESSON_EXERCISE_SORT) {
+      throw new ExerciseError("CONFLICT", "章节关联排序空间已耗尽，请联系管理员处理");
+    }
     const link = await tx.lessonExercise.create({
-      data: { courseId: lesson.courseId, lessonId: lesson.id, exerciseId: exercise.id, sortOrder },
+      data: { courseId: lesson.courseId, lessonId: lesson.id, exerciseId: input.exerciseId, sortOrder },
       select: { id: true, sortOrder: true },
     });
     await audit(tx, "exercise.link.add", "lesson_exercise", link.id, actor, {
       courseId: lesson.courseId,
       lessonId: lesson.id,
-      exerciseId: exercise.id,
+      exerciseId: input.exerciseId,
       sortOrder,
     });
     return link;
@@ -512,10 +640,16 @@ export async function addLessonExercise(input: LessonExerciseInput, actor: Actor
 
 export async function removeLessonExercise(id: string, actor: Actor) {
   return getPrisma().$transaction(async (tx) => {
-    const link = await tx.lessonExercise.findUnique({ where: { id }, select: { id: true, courseId: true, lessonId: true, exerciseId: true } });
-    if (!link) throw new ExerciseError("NOT_FOUND", "习题关联不存在");
-    await tx.lessonExercise.delete({ where: { id } });
-    await audit(tx, "exercise.link.remove", "lesson_exercise", id, actor, {
+    const preview = await tx.lessonExercise.findUnique({
+      where: { id },
+      select: { lessonId: true, courseId: true, exerciseId: true },
+    });
+    if (!preview) throw new ExerciseError("NOT_FOUND", "习题关联不存在");
+    await lockLesson(tx, preview.lessonId, preview.courseId);
+    await lockExerciseReference(tx, preview.exerciseId);
+    const link = await lockLessonExercise(tx, id, preview.lessonId);
+    await tx.lessonExercise.delete({ where: { id: link.id } });
+    await audit(tx, "exercise.link.remove", "lesson_exercise", link.id, actor, {
       courseId: link.courseId,
       lessonId: link.lessonId,
       exerciseId: link.exerciseId,
@@ -525,18 +659,31 @@ export async function removeLessonExercise(id: string, actor: Actor) {
 
 export async function moveLessonExercise(input: LessonExerciseMoveInput, actor: Actor) {
   return getPrisma().$transaction(async (tx) => {
-    const link = await tx.lessonExercise.findUnique({ where: { id: input.id }, select: { id: true, lessonId: true, sortOrder: true } });
-    if (!link) throw new ExerciseError("NOT_FOUND", "习题关联不存在");
+    const preview = await tx.lessonExercise.findUnique({
+      where: { id: input.id },
+      select: { lessonId: true, courseId: true, exerciseId: true },
+    });
+    if (!preview) throw new ExerciseError("NOT_FOUND", "习题关联不存在");
+    await lockLesson(tx, preview.lessonId, preview.courseId);
+    await lockExerciseReference(tx, preview.exerciseId);
+    const link = await lockLessonExercise(tx, input.id, preview.lessonId);
     const rows = await tx.lessonExercise.findMany({
       where: { lessonId: link.lessonId },
-      orderBy: { sortOrder: "asc" },
+      orderBy: [{ sortOrder: "asc" }, { id: "asc" }],
       select: { id: true, sortOrder: true },
     });
     const index = rows.findIndex((row) => row.id === link.id);
     const neighbor = rows[input.direction === "up" ? index - 1 : index + 1];
     if (!neighbor) return { id: link.id, sortOrder: link.sortOrder };
-    const max = await tx.lessonExercise.findFirst({ where: { lessonId: link.lessonId }, orderBy: { sortOrder: "desc" }, select: { sortOrder: true } });
+    const max = await tx.lessonExercise.findFirst({
+      where: { lessonId: link.lessonId },
+      orderBy: { sortOrder: "desc" },
+      select: { sortOrder: true },
+    });
     const temp = (max?.sortOrder ?? 0) + 1;
+    if (temp > MAX_LESSON_EXERCISE_SORT) {
+      throw new ExerciseError("CONFLICT", "章节关联排序空间已耗尽，请联系管理员处理");
+    }
     await tx.lessonExercise.update({ where: { id: link.id }, data: { sortOrder: temp } });
     await tx.lessonExercise.update({ where: { id: neighbor.id }, data: { sortOrder: link.sortOrder } });
     await tx.lessonExercise.update({ where: { id: link.id }, data: { sortOrder: neighbor.sortOrder } });

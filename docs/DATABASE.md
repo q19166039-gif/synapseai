@@ -73,9 +73,12 @@ exercises ──1:N── lesson_exercises (RESTRICT：删除习题前必须先�
 - 状态机：`DRAFT→PUBLISHED`（显式发布并在事务内按题型校验）、`PUBLISHED→ARCHIVED`、`ARCHIVED→DRAFT`；恢复后必须重新发布才公开。
 - 发布校验：单选题恰好一个正确选项；多选题至少两个正确选项且全对才得分；判断题必须有合法布尔答案；填空题至少一个规范化答案。
 - 选择题正确答案存 `exercise_choices.is_correct`；判断题/填空题答案存 `exercises.answer_data`（JSONB）。`answer_data` 不出现在公开查询。
+- 选择题更新按“完整选项列表”行级同步，不做全量删除重建：已有且保留的选项保留原 UUID；新增选项分配新 UUID；未出现在提交列表的已有选项视为显式删除。任何传入的已有 ID 必须属于当前习题，跨题 ID 被拒绝。
+- 选项内容、正确标记与顺序在同一个习题事务内更新；提交数组顺序是唯一排序来源。因 `(exercise_id, sort_order)` 为即时唯一约束，保留项先移到临时排序区间，再删除、写回最终顺序。
 - 已发布习题禁止 `autosave`，必须显式保存；已归档习题只读；已发布习题不能改变题型。
-- `version` 为整数乐观锁；正式更新使用 `id + expectedVersion`，成功后 `version + 1`。
+- `version` 为整数乐观锁；正式更新使用 `id + expectedVersion`，成功后 `version + 1`。选项行级同步在习题行 `FOR UPDATE` 之后执行。
 - 章节关联由 `(course_id, lesson_id)` 复合外键保证同课程，同一习题可复用到多个章节；删除关联只删 `lesson_exercises`。
+- 章节关联新增/移除/排序统一按 `lesson → exercise → lesson_exercise` 顺序加锁，章节行锁把同一章节内的关联变更串行化，避免并发新增产生重复 `sort_order` 或交叉死锁；保留现有唯一约束、复合外键和审计事务。
 - 本轮不建 `Attempt/Answer/WrongAnswer/Progress`；即时判题不写长期答题历史。
 
 ## 迁移
@@ -134,7 +137,7 @@ CI 验证（`db-roles` job）：新建库 → 超级用户初始化角色 → mi
 
 - 集成测试：`tests/integration/db.test.ts`（真实 PostgreSQL，覆盖迁移、约束、事务、分页、持久化、公开/后台分离、发布状态机、错误凭据 readyz）
 - 课程集成测试：`tests/integration/courses.test.ts`（课程/分组/章节 CRUD、状态机、乐观锁、并发排序约束、公开查询隔离、审计；C01 复合外键、C02 发布不变量并发、C03 状态转换、C04 并发新增/排序）
-- 习题集成测试：`tests/integration/exercises.test.ts`（习题/选项/关联 CRUD、发布校验、状态机、版本锁、已发布 autosave 拒绝、跨课程复合外键、公开字段隔离、匿名判题、sitemap 一致）
+- 习题集成测试：`tests/integration/exercises.test.ts`（习题/选项/关联 CRUD、选项 UUID 稳定与跨题拒绝、关联并发锁、发布校验、状态机、版本锁、已发布 autosave 拒绝、跨课程复合外键、公开字段隔离、匿名判题、sitemap 一致）
 - 权限验证：`prisma/roles-check.ts`（应用账户真实 Prisma CRUD + 跨课程复合外键拒绝 + 审计不可改删 + 迁移表无权限 + 无 DDL）
 - ARM64 运行检查：`prisma/arm64-check.mjs`（pg 驱动层）+ `prisma/arm64-prisma-check.ts`（Prisma Client + 业务访问层，构建期 esbuild 打包为纯 JS，在真实 arm64 容器执行；tsx 无法在 arm64 容器运行）
 - 备份恢复演练：`scripts/db-restore-drill.sh`（独立库，禁止碰正式库）

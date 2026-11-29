@@ -3,6 +3,7 @@
 本目录是 SynapseAI 2.0 第二阶段第二批的工程记录。本批次交付 **P2-03 公开学习中心/课程阅读** 与 **P2-04 习题管理/匿名即时答题**，只创建独立功能 PR，**不合并、不部署**。生产环境保持 `964bbce` 基线，等待 ChatGPT 对 GitHub 源码独立审查。
 
 - 施工日期：2026-11-29（北京时间）
+- 审查整改：基于 `611c22da2e985fd61001688839f5b7181ef15e85`，仅整改 E01 选项 ID 稳定与 E02 章节关联并发控制，不增加无关功能
 - 分支：`feat/p2-03-04-learning-and-exercises`
 - 正式基线：`964bbce9aacff1267053fbcf2943c9d388830099`
 - PR：<https://github.com/q19166039-gif/synapseai/pull/19>
@@ -275,6 +276,20 @@ stateDiagram-v2
 - 已发布后修改题干、选项、正确答案或解析，必须走显式更新流程并生成审计；不会因自动保存直接改变公开内容。
 - 本轮没有完整历史版本表；保留 `version` 与题型锁定作为未来兼容接口。
 
+### 选项行级同步（E01）
+
+选择题选项不采用每次更新全量 `deleteMany + createMany`，而是按提交的完整选项列表做行级同步：
+
+- 已存在且未被删除的选项保留原 UUID，只更新内容、正确标记与排序。
+- 新增选项不带 `id`，由数据库分配新 UUID；新选项不会复用旧 UUID。
+- 已有选项未出现在本次完整选项列表时，视为显式删除；只删除这些行。
+- 所有传入的已有 ID 必须属于当前习题；跨题 ID、重复 ID 在服务层校验并整笔事务回滚。
+- 选项内容、正确标记、排序在同一个习题事务内更新；提交数组顺序是唯一排序来源。
+- `(exercise_id, sort_order)` 是即时唯一约束，因此保留项先移到当前最大排序之后的临时区间，再删除、写回最终顺序。
+- 已发布习题仍只能显式保存；已发布自动保存继续拒绝；整笔更新仍受习题整数 `version` 乐观锁保护。
+
+后台编辑器的 `choicesJson` 会回传已有选项 `id`，E2E 同时断言保存前后 ID 不变；真实 PostgreSQL 集成测试覆盖改文字、改正确答案、调顺序、删除、新增和跨题拒绝。
+
 ### 判题接口
 
 请求：
@@ -341,6 +356,16 @@ Origin: https://blog.synapseai.dpdns.org
 - 移除关联只删 `lesson_exercises`，不误删其他章节复用的习题。
 - 所有后台操作复用 `requireAdminAction`、`assertCsrf(formData)` 与审计；审计 metadata 不含答案。
 
+### 章节关联并发控制（E02）
+
+章节关联的新增、移除、上下移统一采用章节级行锁，不引入 Redis、队列或新的锁服务：
+
+- 统一锁顺序：`lesson → exercise → lesson_exercise`；所有涉及章节与习题双实体的操作按同一顺序加锁。
+- 新增/移除/排序先锁章节行，把同一章节内的关联变更串行化；涉及习题实体时再锁习题行，最后锁关联行。
+- 新增在章节锁内读取当前最大 `sort_order`，避免两个并发新增算出相同位置；同一习题重复新增在锁内返回业务 `CONFLICT`，不暴露数据库唯一冲突。
+- 排序在章节锁内完成临时位置交换，保留 `(lesson_id, sort_order)` 唯一约束；移除只删 `lesson_exercises`，不误删可复用习题。
+- 真实 PostgreSQL 集成测试覆盖两个并发新增、两个并发排序、新增与排序交错，断言没有重复排序、丢失关联或未处理数据库冲突。
+
 ### 公开答题
 
 `src/components/public/exercise-player.tsx` 支持四类题型：
@@ -362,6 +387,8 @@ Origin: https://blog.synapseai.dpdns.org
 | 单题高频请求 | 通过；第 21 次触发 429，带 `retry-after` |
 | 恶意 Markdown（`<script>`、`onerror`、`javascript:`） | 通过；公开页面不执行、不输出危险脚本；题干以安全渲染管线处理 |
 | 跨课程章节/习题关联 | 通过；服务层拒绝，数据库复合外键 `P2003` 兜底 |
+| 跨题选项 ID 注入 | 通过；服务层拒绝，整笔习题更新回滚，版本与题干保持不变 |
+| 章节关联并发 | 通过；真实 PostgreSQL 并发新增/排序/交错测试，无重复排序、丢失关联或未处理唯一冲突 |
 | 审计只追加 | 通过；应用账户 UPDATE/DELETE/TRUNCATE 被拒绝 |
 | 迁移表不可读、无 DDL | 通过；应用账户权限检查 11/11 |
 | 未登录匿名答题 | 通过；E2E 不登录完成四类答题与重答 |
@@ -377,14 +404,14 @@ Origin: https://blog.synapseai.dpdns.org
 | `tsc --noEmit` | **通过** | TypeScript strict |
 | `next build` | **通过** | standalone；路由包含 `/learn` 三页、`/admin/exercises` 四页、判题 API |
 | 单元测试 | **117/117 通过** | 15 个文件；含习题 schema 4 项、限流 3 项 |
-| 真实 PostgreSQL 集成测试 | **91/91 通过** | 6 个文件；既有 76 项 + 习题 15 项 |
+| 真实 PostgreSQL 集成测试 | **98/98 通过** | 6 个文件；既有 76 项 + 习题 22 项（含 E01 选项 ID 3 项、E02 并发锁 4 项） |
 | 应用账户权限检查 | **11/11 通过** | 习题/选项/关联 CRUD、跨课程拒绝、审计只追加、迁移表无权限、无 DDL |
 | 完整 Playwright | **64/64 通过** | 含公开学习 5 项、后台习题 2 项、文章/认证/课程/CSP/Mermaid 全回归 |
 | CSP 三浏览器 | **9/9 通过** | Chromium/Firefox/WebKit |
 | Mermaid 三浏览器 | **18/18 通过** | Chromium/Firefox/WebKit |
 | ARM64 验证 | **本地 SQL 13/13 + CI 容器通过** | 本地 `arm64-check.mjs` 覆盖 14 张核心表、课程/习题写入、跨课程复合外键；CI `arm64-runtime` 构建并运行 linux/arm64 应用/迁移/Prisma 镜像通过 |
 | 旧应用 + 新 schema | **通过** | 基线 `964bbce` 应用在 0001～0004 schema 上 healthz/readyz 200、`schemaReady=true`、首页 200 |
-| 完整 GitHub CI | **12 个执行 job 成功，publish 按 PR 跳过** | 工程代码 run [46280952059](https://github.com/q19166039-gif/synapseai/actions/runs/46280952059)；文档提交后最终 HEAD 会在同一 PR 重跑 pipeline，以最新 checks 为准 |
+| 完整 GitHub CI | **以 PR #19 最终整改 HEAD 的 checks 为准** | 按本轮要求只对最终 HEAD 跑一次；本地回归结果见上表，CI run 与 job 结果回填到 PR 正文 |
 
 测试库：
 
@@ -423,7 +450,7 @@ Origin: https://blog.synapseai.dpdns.org
 建议按以下顺序审查：
 
 1. `prisma/schema.prisma` 与 `prisma/migrations/0004_exercises/migration.sql`：三表、复合外键、唯一索引、CHECK、未改写历史迁移。
-2. `src/server/exercises/service.ts`：发布校验、状态机、版本锁、已发布/归档写保护、章节关联、公开字段隔离、判题。
+2. `src/server/exercises/service.ts`：发布校验、状态机、版本锁、选项 UUID 行级同步与跨题拒绝、章节关联统一锁顺序、已发布/归档写保护、公开字段隔离、判题。
 3. `src/app/api/exercises/[exerciseId]/check/route.ts` 与 `src/server/exercises/rate-limit.ts`：同源、Content-Type、2 KB、三层限流、错误码。
 4. `src/server/learning/service.ts` 与 `src/server/courses/service.ts`：公开双重过滤、空分组隐藏、前后章节、sitemap。
 5. `src/components/public/exercise-player.tsx` 与 `src/components/admin/exercise-editor.tsx`：不预置答案、显式保存、已发布/归档保护、键盘/移动端。

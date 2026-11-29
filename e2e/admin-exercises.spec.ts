@@ -47,6 +47,9 @@ test("后台习题列表、新建、预览、关联、发布与公开读取", as
   await expect(page.getByRole("status")).toContainText("习题草稿已创建");
   await expect(page.getByText("草稿", { exact: true }).first()).toBeVisible();
   await expect(page.locator('select[name="type"]')).toHaveValue("SINGLE_CHOICE");
+  const createdChoices = JSON.parse(await page.locator('input[name="choicesJson"]').inputValue()) as Array<{ id?: string }>;
+  expect(createdChoices).toHaveLength(2);
+  expect(createdChoices.every((choice) => /^[0-9a-f-]{36}$/.test(choice.id ?? ""))).toBe(true);
   await page.screenshot({ path: `${SHOT_DIR}/admin-exercise-editor-light.png`, fullPage: true });
 
   await page.goto(`/admin/exercises/${exerciseId}/preview`);
@@ -85,9 +88,12 @@ test("已发布习题显式更新、列表筛选、归档与公开隐藏", async
   await expect(page.locator('select[name="type"]')).toBeDisabled();
 
   await page.locator('textarea[name="prompt"]').fill(UPDATED_PROMPT);
+  const beforeSave = JSON.parse(await page.locator('input[name="choicesJson"]').inputValue()) as Array<{ id?: string }>;
   await page.getByRole("button", { name: "显式保存" }).click();
   await expect(page.getByRole("status")).toContainText("习题内容已显式保存", { timeout: 30_000 });
   await expect(page.getByText(/v[2-9]/).first()).toBeVisible();
+  const afterSave = JSON.parse(await page.locator('input[name="choicesJson"]').inputValue()) as Array<{ id?: string }>;
+  expect(afterSave.map((choice) => choice.id)).toEqual(beforeSave.map((choice) => choice.id));
 
   await page.goto("/admin/exercises");
   await page.getByLabel("搜索习题题干").fill(UPDATED_PROMPT.slice(0, 18));

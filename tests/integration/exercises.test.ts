@@ -66,6 +66,21 @@ async function newExercise(overrides: Partial<Parameters<typeof createExercise>[
   return exercise;
 }
 
+async function newLinkLesson(label: string) {
+  const section = await saveSection({ courseId, title: `并发分组 ${label}`, summary: "" }, actor);
+  return createLesson(
+    {
+      courseId,
+      sectionId: section.id,
+      title: `并发章节 ${label}`,
+      slug: `${suffix}-${label}`,
+      summary: "",
+      estimatedMinutes: 10,
+    },
+    actor,
+  );
+}
+
 beforeAll(async () => {
   const user = await prisma.user.create({
     data: { email: actor.email, name: "习题测试管理员", role: "ADMIN" },
@@ -301,6 +316,117 @@ describe("习题生命周期与发布校验", () => {
   });
 });
 
+describe("习题选项 ID 稳定与归属", () => {
+  it("修改选项文字、正确答案与顺序时，未删除选项保留原 UUID", async () => {
+    const exercise = await newExercise({
+      choices: [
+        { content: "选项 A", isCorrect: true },
+        { content: "选项 B", isCorrect: false },
+        { content: "选项 C", isCorrect: false },
+      ],
+    });
+    const before = await getAdminExerciseDetail(exercise.id);
+    const originalIds = before!.choices.map((choice) => choice.id);
+
+    await updateExercise(
+      {
+        id: exercise.id,
+        type: ExerciseType.SINGLE_CHOICE,
+        prompt: "选项 ID 稳定测试",
+        explanation: "修改文字、正确答案和顺序。",
+        choices: [
+          { id: originalIds[2], content: "选项 C 已改", isCorrect: false },
+          { id: originalIds[1], content: "选项 B 已改", isCorrect: true },
+          { id: originalIds[0], content: "选项 A 已改", isCorrect: false },
+        ],
+        fillAnswers: [],
+        expectedVersion: 1,
+        mode: "save",
+      },
+      actor,
+    );
+
+    const after = await getAdminExerciseDetail(exercise.id);
+    expect(after!.version).toBe(2);
+    expect(after!.choices.map((choice) => choice.id)).toEqual([originalIds[2], originalIds[1], originalIds[0]]);
+    expect(after!.choices.map((choice) => choice.content)).toEqual(["选项 C 已改", "选项 B 已改", "选项 A 已改"]);
+    expect(after!.choices.map((choice) => choice.isCorrect)).toEqual([false, true, false]);
+    expect(new Set(after!.choices.map((choice) => choice.sortOrder))).toEqual(new Set([0, 1, 2]));
+  });
+
+  it("删除与新增只影响对应选项：删除项消失，新增项获得新 UUID", async () => {
+    const exercise = await newExercise({
+      choices: [
+        { content: "保留项 B", isCorrect: true },
+        { content: "删除项 A", isCorrect: false },
+        { content: "删除项 C", isCorrect: false },
+      ],
+    });
+    const before = await getAdminExerciseDetail(exercise.id);
+    const kept = before!.choices.find((choice) => choice.content === "保留项 B")!;
+    const removedIds = before!.choices.filter((choice) => choice.id !== kept.id).map((choice) => choice.id);
+
+    await updateExercise(
+      {
+        id: exercise.id,
+        type: ExerciseType.SINGLE_CHOICE,
+        prompt: "删除与新增测试",
+        explanation: "",
+        choices: [
+          { id: kept.id, content: "保留项 B 已改", isCorrect: false },
+          { content: "新增项 D", isCorrect: true },
+        ],
+        fillAnswers: [],
+        expectedVersion: 1,
+        mode: "save",
+      },
+      actor,
+    );
+
+    const after = await getAdminExerciseDetail(exercise.id);
+    expect(after!.choices).toHaveLength(2);
+    expect(after!.choices[0]!.id).toBe(kept.id);
+    expect(after!.choices[0]!.content).toBe("保留项 B 已改");
+    expect(after!.choices[1]!.id).not.toBe(kept.id);
+    expect(after!.choices[1]!.id).toMatch(/^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/);
+    expect(after!.choices[1]!.content).toBe("新增项 D");
+    expect(after!.choices.some((choice) => removedIds.includes(choice.id))).toBe(false);
+    expect(new Set(after!.choices.map((choice) => choice.sortOrder))).toEqual(new Set([0, 1]));
+  });
+
+  it("拒绝跨题选项 ID，并回滚题干与选项修改", async () => {
+    const target = await newExercise({ prompt: "目标题目" });
+    const other = await newExercise({ prompt: "另一道题目" });
+    const targetBefore = await getAdminExerciseDetail(target.id);
+    const otherDetail = await getAdminExerciseDetail(other.id);
+    const targetIds = targetBefore!.choices.map((choice) => choice.id);
+
+    await expect(
+      updateExercise(
+        {
+          id: target.id,
+          type: ExerciseType.SINGLE_CHOICE,
+          prompt: "不应写入的题干",
+          explanation: "",
+          choices: [
+            { id: targetIds[0], content: "目标选项", isCorrect: true },
+            { id: otherDetail!.choices[0]!.id, content: "跨题选项", isCorrect: false },
+          ],
+          fillAnswers: [],
+          expectedVersion: 1,
+          mode: "save",
+        },
+        actor,
+      ),
+    ).rejects.toMatchObject({ code: "VALIDATION" });
+
+    const targetAfter = await getAdminExerciseDetail(target.id);
+    expect(targetAfter!.version).toBe(1);
+    expect(targetAfter!.prompt).toBe("目标题目");
+    expect(targetAfter!.choices.map((choice) => choice.id)).toEqual(targetIds);
+  });
+});
+
 describe("章节关联与公开答案隔离", () => {
   it("关联后公开题面不包含答案/解析字段，判题只返回本次结果", async () => {
     const exercise = await newExercise();
@@ -333,10 +459,12 @@ describe("章节关联与公开答案隔离", () => {
     ).rejects.toMatchObject({ code: "VALIDATION" });
   });
 
-  it("已发布习题显式更新会影响公开题面，但版本递增", async () => {
+  it("已发布习题显式更新会影响公开题面，但版本递增且保留选项 UUID", async () => {
     const exercise = await newExercise();
     await addLessonExercise({ courseId, lessonId, exerciseId: exercise.id }, actor);
     await transitionExercise({ id: exercise.id, expectedVersion: 1, operation: "publish" }, actor);
+    const before = await getAdminExerciseDetail(exercise.id);
+    const originalIds = before!.choices.map((choice) => choice.id);
     await updateExercise(
       {
         id: exercise.id,
@@ -344,8 +472,8 @@ describe("章节关联与公开答案隔离", () => {
         prompt: "更新后的题干",
         explanation: "更新后的解析",
         choices: [
-          { content: "A2", isCorrect: true },
-          { content: "B2", isCorrect: false },
+          { id: originalIds[0], content: "A2", isCorrect: true },
+          { id: originalIds[1], content: "B2", isCorrect: false },
         ],
         fillAnswers: [],
         expectedVersion: 2,
@@ -353,6 +481,9 @@ describe("章节关联与公开答案隔离", () => {
       },
       actor,
     );
+    const after = await getAdminExerciseDetail(exercise.id);
+    expect(after!.version).toBe(3);
+    expect(after!.choices.map((choice) => choice.id)).toEqual(originalIds);
     const list = await listPublicExercisesForLesson(`${suffix}-course`, lessonSlug);
     expect(list.find((item) => item.id === exercise.id)?.prompt).toBe("更新后的题干");
     expect(list.find((item) => item.id === exercise.id)?.version).toBe(3);
@@ -397,6 +528,93 @@ describe("章节关联与公开答案隔离", () => {
     expect(ids[0]).toBe(second.id);
     await removeLessonExercise(link1.id, actor);
     await removeLessonExercise(link2.id, actor);
+  });
+});
+
+describe("章节关联并发控制", () => {
+  it("两个并发新增不同习题：都成功且排序唯一", async () => {
+    const lesson = await newLinkLesson("add-distinct");
+    const first = await newExercise({ prompt: "并发新增一" });
+    const second = await newExercise({ prompt: "并发新增二" });
+
+    const results = await Promise.allSettled([
+      addLessonExercise({ courseId, lessonId: lesson.id, exerciseId: first.id }, actor),
+      addLessonExercise({ courseId, lessonId: lesson.id, exerciseId: second.id }, actor),
+    ]);
+    expect(results.every((result) => result.status === "fulfilled")).toBe(true);
+
+    const rows = await prisma.lessonExercise.findMany({
+      where: { lessonId: lesson.id },
+      orderBy: { sortOrder: "asc" },
+      select: { exerciseId: true, sortOrder: true },
+    });
+    expect(rows).toHaveLength(2);
+    expect(rows.map((row) => row.sortOrder)).toEqual([0, 1]);
+    expect(new Set(rows.map((row) => row.exerciseId))).toEqual(new Set([first.id, second.id]));
+  });
+
+  it("两个并发新增同一习题：一个成功，另一个返回业务冲突而不是数据库异常", async () => {
+    const lesson = await newLinkLesson("add-same");
+    const exercise = await newExercise({ prompt: "并发新增同一题" });
+
+    const results = await Promise.allSettled([
+      addLessonExercise({ courseId, lessonId: lesson.id, exerciseId: exercise.id }, actor),
+      addLessonExercise({ courseId, lessonId: lesson.id, exerciseId: exercise.id }, actor),
+    ]);
+    expect(results.filter((result) => result.status === "fulfilled")).toHaveLength(1);
+    const rejected = results.find((result) => result.status === "rejected");
+    expect(rejected?.status).toBe("rejected");
+    if (rejected?.status === "rejected") expect(rejected.reason).toMatchObject({ code: "CONFLICT" });
+    expect(await prisma.lessonExercise.count({ where: { lessonId: lesson.id } })).toBe(1);
+  });
+
+  it("两个并发排序：都成功，最终仍是完整且无重复的连续顺序", async () => {
+    const lesson = await newLinkLesson("move-concurrent");
+    const first = await newExercise({ prompt: "并发排序一" });
+    const second = await newExercise({ prompt: "并发排序二" });
+    const third = await newExercise({ prompt: "并发排序三" });
+    const link1 = await addLessonExercise({ courseId, lessonId: lesson.id, exerciseId: first.id }, actor);
+    const link2 = await addLessonExercise({ courseId, lessonId: lesson.id, exerciseId: second.id }, actor);
+    const link3 = await addLessonExercise({ courseId, lessonId: lesson.id, exerciseId: third.id }, actor);
+
+    const results = await Promise.allSettled([
+      moveLessonExercise({ id: link2.id, direction: "up" }, actor),
+      moveLessonExercise({ id: link3.id, direction: "up" }, actor),
+    ]);
+    expect(results.every((result) => result.status === "fulfilled")).toBe(true);
+
+    const rows = await prisma.lessonExercise.findMany({
+      where: { lessonId: lesson.id },
+      orderBy: { sortOrder: "asc" },
+      select: { id: true, sortOrder: true },
+    });
+    expect(rows).toHaveLength(3);
+    expect(rows.map((row) => row.sortOrder)).toEqual([0, 1, 2]);
+    expect(new Set(rows.map((row) => row.id)).size).toBe(3);
+    expect(rows.map((row) => row.id).sort()).toEqual([link1.id, link2.id, link3.id].sort());
+  });
+
+  it("新增与排序交错：不重复、不丢失，新增项进入末尾", async () => {
+    const lesson = await newLinkLesson("add-move-interleave");
+    const first = await newExercise({ prompt: "交错一" });
+    const second = await newExercise({ prompt: "交错二" });
+    const third = await newExercise({ prompt: "交错三" });
+    await addLessonExercise({ courseId, lessonId: lesson.id, exerciseId: first.id }, actor);
+    const link2 = await addLessonExercise({ courseId, lessonId: lesson.id, exerciseId: second.id }, actor);
+
+    const results = await Promise.allSettled([
+      addLessonExercise({ courseId, lessonId: lesson.id, exerciseId: third.id }, actor),
+      moveLessonExercise({ id: link2.id, direction: "up" }, actor),
+    ]);
+    expect(results.every((result) => result.status === "fulfilled")).toBe(true);
+
+    const rows = await prisma.lessonExercise.findMany({
+      where: { lessonId: lesson.id },
+      orderBy: { sortOrder: "asc" },
+      select: { exerciseId: true, sortOrder: true },
+    });
+    expect(rows.map((row) => row.sortOrder)).toEqual([0, 1, 2]);
+    expect(rows.map((row) => row.exerciseId)).toEqual([second.id, first.id, third.id]);
   });
 });
 

@@ -10,7 +10,7 @@ import type { AdminExerciseDetail } from "@/server/exercises/service";
 import type { ExerciseType } from "@/generated/prisma/enums";
 import { cn } from "@/lib/utils";
 
-type ChoiceDraft = { key: string; content: string; isCorrect: boolean };
+type ChoiceDraft = { key: string; id?: string; content: string; isCorrect: boolean };
 
 function readBooleanAnswer(answerData: unknown): boolean {
   if (!answerData || typeof answerData !== "object" || Array.isArray(answerData)) return true;
@@ -28,7 +28,7 @@ function readFillAnswers(answerData: unknown): string[] {
 
 function initialChoices(exercise?: AdminExerciseDetail): ChoiceDraft[] {
   if (exercise?.choices.length) {
-    return exercise.choices.map((choice) => ({ key: choice.id, content: choice.content, isCorrect: choice.isCorrect }));
+    return exercise.choices.map((choice) => ({ key: choice.id, id: choice.id, content: choice.content, isCorrect: choice.isCorrect }));
   }
   return [
     { key: "choice-new-1", content: "", isCorrect: false },
@@ -114,7 +114,7 @@ export function ExerciseEditor({
       {exercise ? <input type="hidden" name="expectedVersion" value={exercise.version} /> : null}
       <input type="hidden" name="mode" value="save" />
       {published ? <input type="hidden" name="type" value={type} /> : null}
-      <input type="hidden" name="choicesJson" value={JSON.stringify(choices.map(({ content, isCorrect }) => ({ content, isCorrect })))} />
+      <input type="hidden" name="choicesJson" value={JSON.stringify(choices.map(({ id, content, isCorrect }) => (id ? { id, content, isCorrect } : { content, isCorrect })))} />
       {type === "TRUE_FALSE" ? <input type="hidden" name="answerBoolean" value={String(answerBoolean)} /> : null}
       {type === "FILL_BLANK" ? <input type="hidden" name="fillAnswersJson" value={JSON.stringify(fillAnswers)} /> : null}
 
