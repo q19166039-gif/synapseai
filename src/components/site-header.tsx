@@ -2,6 +2,7 @@ import Link from "next/link";
 import { ThemeToggle } from "@/components/theme-toggle";
 
 const nav = [
+  { href: "/learn", label: "学习" },
   { href: "/posts", label: "文章" },
   { href: "/categories", label: "分类" },
   { href: "/tags", label: "标签" },

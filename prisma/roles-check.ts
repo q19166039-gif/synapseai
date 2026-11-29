@@ -3,7 +3,7 @@
  *
  * 以**应用账户**（synapseai_app）通过真实 Prisma Client 跑业务 CRUD，并验证
  * 越权操作全部被数据库拒绝：
- *   - 业务表 CRUD 可用、事务可用
+ *   - 业务表 CRUD 可用、事务可用（含习题、选项、章节关联）
  *   - audit_logs 可追加、不可 UPDATE / DELETE / TRUNCATE
  *   - _prisma_migrations 不可读、不可写
  *   - 无 DDL 权限（CREATE TABLE 被拒）
@@ -95,8 +95,30 @@ async function main() {
     data: { courseId: otherCourse.id, title: "权限校验分组二", sortOrder: 0 },
     select: { id: true },
   });
+  const exercise = await prisma.exercise.create({
+    data: {
+      type: "SINGLE_CHOICE",
+      prompt: "权限校验单题",
+      explanation: "role check",
+      status: "DRAFT",
+      version: 1,
+      choices: {
+        create: [
+          { content: "A", isCorrect: true, sortOrder: 0 },
+          { content: "B", isCorrect: false, sortOrder: 1 },
+        ],
+      },
+    },
+    select: { id: true },
+  });
+  await prisma.exercise.update({ where: { id: exercise.id }, data: { prompt: "权限校验单题（更新）" } });
+  await prisma.exerciseChoice.updateMany({ where: { exerciseId: exercise.id }, data: { isCorrect: false } });
+  const link = await prisma.lessonExercise.create({
+    data: { courseId: course.id, lessonId: lesson.id, exerciseId: exercise.id, sortOrder: 0 },
+    select: { id: true },
+  });
   const counted = await prisma.post.count({ where: { authorId: user.id } });
-  ok("业务表 CRUD（用户/文章/标签/关联/课程/分组/章节）", `posts=${counted} lessons=${lesson.id ? 1 : 0}`);
+  ok("业务表 CRUD（用户/文章/标签/关联/课程/分组/章节/习题/选项）", `posts=${counted} lessons=${lesson.id ? 1 : 0} links=${link.id ? 1 : 0}`);
 
   // C01：应用账户直接尝试跨课程关联，必须由复合外键拒绝，不能依赖服务层。
   try {
@@ -115,6 +137,18 @@ async function main() {
     const message = String((error as Error)?.message ?? error);
     if (/P2003|foreign key|外键/.test(message)) ok("跨课程章节关联被数据库拒绝", "foreign key P2003");
     else bad("跨课程章节关联被数据库拒绝", `非预期错误：${message.slice(0, 160)}`);
+  }
+
+  // P2-04：应用账户直接尝试把习题关联到“课程 ID + 别课程章节 ID”，必须由复合外键拒绝。
+  try {
+    await prisma.lessonExercise.create({
+      data: { courseId: otherCourse.id, lessonId: lesson.id, exerciseId: exercise.id, sortOrder: 99 },
+    });
+    bad("跨课程习题关联被数据库拒绝", "写入竟然成功");
+  } catch (error) {
+    const message = String((error as Error)?.message ?? error);
+    if (/P2003|foreign key|外键/.test(message)) ok("跨课程习题关联被数据库拒绝", "foreign key P2003");
+    else bad("跨课程习题关联被数据库拒绝", `非预期错误：${message.slice(0, 160)}`);
   }
 
   await prisma.$transaction(async (tx) => {
@@ -137,6 +171,9 @@ async function main() {
   await expectDenied("无 DDL 权限", () => prisma.$executeRawUnsafe("CREATE TABLE should_not_exist(id int)"));
 
   await prisma.postTag.deleteMany({ where: { postId: post.id } });
+  await prisma.lessonExercise.deleteMany({ where: { exerciseId: exercise.id } });
+  await prisma.exerciseChoice.deleteMany({ where: { exerciseId: exercise.id } });
+  await prisma.exercise.delete({ where: { id: exercise.id } });
   await prisma.lesson.delete({ where: { id: lesson.id } });
   await prisma.courseSection.delete({ where: { id: section.id } });
   await prisma.courseSection.delete({ where: { id: otherSection.id } });

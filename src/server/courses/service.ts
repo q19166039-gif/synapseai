@@ -121,6 +121,10 @@ export interface PublicCourseDetail {
   description: string;
   difficulty: string;
   publishedAt: Date | null;
+  updatedAt: Date;
+  sectionCount: number;
+  lessonCount: number;
+  estimatedMinutes: number;
   sections: Array<{
     id: string;
     title: string;
@@ -783,7 +787,7 @@ export async function moveLessonDown(input: LessonMoveInput, actor: Actor) {
  * 不返回草稿/归档章节、管理员、审计或后台统计。
  */
 export async function getPublicCourseBySlug(slug: string): Promise<PublicCourseDetail | null> {
-  return getPrisma().course.findFirst({
+  const course = await getPrisma().course.findFirst({
     where: { slug, status: CourseStatus.PUBLISHED },
     select: {
       id: true,
@@ -793,7 +797,10 @@ export async function getPublicCourseBySlug(slug: string): Promise<PublicCourseD
       description: true,
       difficulty: true,
       publishedAt: true,
+      updatedAt: true,
       sections: {
+        // 只返回至少有一个已发布章节的分组；否则会通过分组标题/摘要泄漏草稿结构。
+        where: { lessons: { some: { status: CourseStatus.PUBLISHED } } },
         orderBy: [{ sortOrder: "asc" }, { id: "asc" }],
         select: {
           id: true,
@@ -817,6 +824,20 @@ export async function getPublicCourseBySlug(slug: string): Promise<PublicCourseD
       },
     },
   });
+  if (!course) return null;
+  const sections = course.sections;
+  const lessonCount = sections.reduce((sum, section) => sum + section.lessons.length, 0);
+  const estimatedMinutes = sections.reduce(
+    (sum, section) => sum + section.lessons.reduce((lessonSum, lesson) => lessonSum + lesson.estimatedMinutes, 0),
+    0,
+  );
+  return {
+    ...course,
+    sections,
+    sectionCount: sections.length,
+    lessonCount,
+    estimatedMinutes,
+  };
 }
 
 /**

@@ -5,7 +5,7 @@
  * 覆盖：Markdown/GFM/表格/任务列表/脚注/提示块/代码/KaTeX/Mermaid、分类、标签、中文搜索、草稿与归档排除。
  */
 import { PrismaPg } from "@prisma/adapter-pg";
-import { PrismaClient } from "../src/generated/prisma/client";
+import { PrismaClient, Prisma } from "../src/generated/prisma/client";
 
 const connectionString = process.env.DATABASE_URL;
 if (!connectionString) {
@@ -207,6 +207,309 @@ async function upsertPost(input: {
   });
 }
 
+
+const E2E_LEARN_COURSE_ID = "00000000-0000-4000-8000-000000000101";
+const E2E_LEARN_DRAFT_COURSE_ID = "00000000-0000-4000-8000-000000000102";
+const E2E_LEARN_ARCHIVED_COURSE_ID = "00000000-0000-4000-8000-000000000103";
+const E2E_LEARN_SECTION_ID = "00000000-0000-4000-8000-000000000201";
+const E2E_LEARN_DRAFT_SECTION_ID = "00000000-0000-4000-8000-000000000202";
+const E2E_LEARN_ARCHIVED_SECTION_ID = "00000000-0000-4000-8000-000000000203";
+
+const E2E_LEARN_LESSON_ONE_ID = "00000000-0000-4000-8000-000000000301";
+const E2E_LEARN_LESSON_TWO_ID = "00000000-0000-4000-8000-000000000302";
+const E2E_LEARN_LESSON_DRAFT_ID = "00000000-0000-4000-8000-000000000303";
+const E2E_LEARN_LESSON_ARCHIVED_ID = "00000000-0000-4000-8000-000000000304";
+
+const E2E_EXERCISE_SINGLE_ID = "00000000-0000-4000-8000-000000000401";
+const E2E_EXERCISE_MULTI_ID = "00000000-0000-4000-8000-000000000402";
+const E2E_EXERCISE_TRUE_FALSE_ID = "00000000-0000-4000-8000-000000000403";
+const E2E_EXERCISE_FILL_ID = "00000000-0000-4000-8000-000000000404";
+const E2E_EXERCISE_DRAFT_ID = "00000000-0000-4000-8000-000000000405";
+const E2E_EXERCISE_ARCHIVED_ID = "00000000-0000-4000-8000-000000000406";
+
+const learnContent = [
+  "## 公开阅读样本",
+  "",
+  "这是一段用于学习中心验收的正文，支持 **Markdown**、`inline code`、KaTeX 与 Mermaid。",
+  "",
+  "行内公式 $a^2 + b^2 = c^2$。",
+  "",
+  "$$",
+  "\\int_0^1 x^2 dx = \\frac{1}{3}",
+  "$$",
+  "",
+  "```ts",
+  "const lesson = \"public\";",
+  "```",
+  "",
+  "```mermaid",
+  "graph TD",
+  "  A[公开课程] --> B[章节阅读]",
+  "  B --> C[匿名练习]",
+  "```",
+  "",
+  "<script>window.__learnXss = true</script>",
+  "",
+  "> [!NOTE]",
+  "> 草稿和归档内容不会进入公开目录。",
+].join("\n");
+
+async function seedLearning() {
+  const course = await prisma.course.upsert({
+    where: { slug: "e2e-learn-course" },
+    update: {
+      title: "软件架构设计入门（学习中心样本）",
+      summary: "从 API、状态机到数据库，建立可阅读、可练习的公开课程。",
+      description: "公开学习中心 E2E 样本：课程目录、章节阅读、公式、Mermaid 与四类习题。",
+      difficulty: "BEGINNER",
+      status: "PUBLISHED",
+      sortOrder: 10,
+      publishedAt: PUBLISHED_AT,
+    },
+    create: {
+      id: E2E_LEARN_COURSE_ID,
+      slug: "e2e-learn-course",
+      title: "软件架构设计入门（学习中心样本）",
+      summary: "从 API、状态机到数据库，建立可阅读、可练习的公开课程。",
+      description: "公开学习中心 E2E 样本：课程目录、章节阅读、公式、Mermaid 与四类习题。",
+      difficulty: "BEGINNER",
+      status: "PUBLISHED",
+      sortOrder: 10,
+      publishedAt: PUBLISHED_AT,
+    },
+    select: { id: true },
+  });
+  const section = await prisma.courseSection.upsert({
+    where: { id: E2E_LEARN_SECTION_ID },
+    update: { courseId: course.id, title: "模块一 · 公开阅读", summary: "课程目录与阅读样本", sortOrder: 0 },
+    create: { id: E2E_LEARN_SECTION_ID, courseId: course.id, title: "模块一 · 公开阅读", summary: "课程目录与阅读样本", sortOrder: 0 },
+    select: { id: true },
+  });
+  const lessonOne = await prisma.lesson.upsert({
+    where: { courseId_slug: { courseId: course.id, slug: "e2e-learn-lesson-one" } },
+    update: {
+      sectionId: section.id,
+      title: "第一节：公开课程阅读",
+      summary: "带公式、流程图、代码与章节练习的公开章节。",
+      content: learnContent,
+      learningObjectives: "- 理解公开阅读边界\n- 读懂公式与流程图\n- 完成四类练习",
+      estimatedMinutes: 18,
+      status: "PUBLISHED",
+      publishedAt: PUBLISHED_AT,
+      sortOrder: 0,
+    },
+    create: {
+      id: E2E_LEARN_LESSON_ONE_ID,
+      courseId: course.id,
+      sectionId: section.id,
+      slug: "e2e-learn-lesson-one",
+      title: "第一节：公开课程阅读",
+      summary: "带公式、流程图、代码与章节练习的公开章节。",
+      content: learnContent,
+      learningObjectives: "- 理解公开阅读边界\n- 读懂公式与流程图\n- 完成四类练习",
+      estimatedMinutes: 18,
+      status: "PUBLISHED",
+      publishedAt: PUBLISHED_AT,
+      sortOrder: 0,
+    },
+    select: { id: true },
+  });
+  const lessonTwo = await prisma.lesson.upsert({
+    where: { courseId_slug: { courseId: course.id, slug: "e2e-learn-lesson-two" } },
+    update: {
+      sectionId: section.id,
+      title: "第二节：前后章节导航",
+      summary: "用于验证上一节/下一节与课程目录。",
+      content: "## 导航样本\n\n这是第二节，用于验证前后章节导航。",
+      learningObjectives: "- 验证章节导航",
+      estimatedMinutes: 8,
+      status: "PUBLISHED",
+      publishedAt: SECOND_PUBLISHED_AT,
+      sortOrder: 1,
+    },
+    create: {
+      id: E2E_LEARN_LESSON_TWO_ID,
+      courseId: course.id,
+      sectionId: section.id,
+      slug: "e2e-learn-lesson-two",
+      title: "第二节：前后章节导航",
+      summary: "用于验证上一节/下一节与课程目录。",
+      content: "## 导航样本\n\n这是第二节，用于验证前后章节导航。",
+      learningObjectives: "- 验证章节导航",
+      estimatedMinutes: 8,
+      status: "PUBLISHED",
+      publishedAt: SECOND_PUBLISHED_AT,
+      sortOrder: 1,
+    },
+    select: { id: true },
+  });
+  await prisma.lesson.upsert({
+    where: { courseId_slug: { courseId: course.id, slug: "e2e-learn-lesson-draft" } },
+    update: { sectionId: section.id, title: "草稿章节", summary: "不应公开", content: "草稿正文", status: "DRAFT", publishedAt: null, sortOrder: 2 },
+    create: { id: E2E_LEARN_LESSON_DRAFT_ID, courseId: course.id, sectionId: section.id, slug: "e2e-learn-lesson-draft", title: "草稿章节", summary: "不应公开", content: "草稿正文", status: "DRAFT", sortOrder: 2 },
+  });
+  await prisma.lesson.upsert({
+    where: { courseId_slug: { courseId: course.id, slug: "e2e-learn-lesson-archived" } },
+    update: { sectionId: section.id, title: "归档章节", summary: "不应公开", content: "归档正文", status: "ARCHIVED", publishedAt: ARCHIVED_AT, sortOrder: 3 },
+    create: { id: E2E_LEARN_LESSON_ARCHIVED_ID, courseId: course.id, sectionId: section.id, slug: "e2e-learn-lesson-archived", title: "归档章节", summary: "不应公开", content: "归档正文", status: "ARCHIVED", publishedAt: ARCHIVED_AT, sortOrder: 3 },
+  });
+
+  // 独立草稿课程/归档课程：即使章节为 PUBLISHED，公开也要被课程状态拦住。
+  const draftCourse = await prisma.course.upsert({
+    where: { slug: "e2e-learn-draft-course" },
+    update: { title: "草稿课程：不应公开", summary: "草稿课程", description: "草稿课程", difficulty: "BEGINNER", status: "DRAFT", sortOrder: 11, publishedAt: null },
+    create: { id: E2E_LEARN_DRAFT_COURSE_ID, slug: "e2e-learn-draft-course", title: "草稿课程：不应公开", summary: "草稿课程", description: "草稿课程", difficulty: "BEGINNER", status: "DRAFT", sortOrder: 11 },
+    select: { id: true },
+  });
+  const draftSection = await prisma.courseSection.upsert({
+    where: { id: E2E_LEARN_DRAFT_SECTION_ID },
+    update: { courseId: draftCourse.id, title: "草稿分组", summary: "不应公开", sortOrder: 0 },
+    create: { id: E2E_LEARN_DRAFT_SECTION_ID, courseId: draftCourse.id, title: "草稿分组", summary: "不应公开", sortOrder: 0 },
+    select: { id: true },
+  });
+  await prisma.lesson.upsert({
+    where: { courseId_slug: { courseId: draftCourse.id, slug: "e2e-learn-draft-course-lesson" } },
+    update: { sectionId: draftSection.id, title: "已发布章节（父课程草稿）", summary: "父课程草稿", content: "不应公开的正文", status: "PUBLISHED", publishedAt: PUBLISHED_AT, sortOrder: 0 },
+    create: { courseId: draftCourse.id, sectionId: draftSection.id, slug: "e2e-learn-draft-course-lesson", title: "已发布章节（父课程草稿）", summary: "父课程草稿", content: "不应公开的正文", status: "PUBLISHED", publishedAt: PUBLISHED_AT, sortOrder: 0 },
+  });
+
+  const archivedCourse = await prisma.course.upsert({
+    where: { slug: "e2e-learn-archived-course" },
+    update: { title: "归档课程：不应公开", summary: "归档课程", description: "归档课程", difficulty: "BEGINNER", status: "ARCHIVED", sortOrder: 12, publishedAt: ARCHIVED_AT },
+    create: { id: E2E_LEARN_ARCHIVED_COURSE_ID, slug: "e2e-learn-archived-course", title: "归档课程：不应公开", summary: "归档课程", description: "归档课程", difficulty: "BEGINNER", status: "ARCHIVED", sortOrder: 12, publishedAt: ARCHIVED_AT },
+    select: { id: true },
+  });
+  const archivedSection = await prisma.courseSection.upsert({
+    where: { id: E2E_LEARN_ARCHIVED_SECTION_ID },
+    update: { courseId: archivedCourse.id, title: "归档分组", summary: "不应公开", sortOrder: 0 },
+    create: { id: E2E_LEARN_ARCHIVED_SECTION_ID, courseId: archivedCourse.id, title: "归档分组", summary: "不应公开", sortOrder: 0 },
+    select: { id: true },
+  });
+  await prisma.lesson.upsert({
+    where: { courseId_slug: { courseId: archivedCourse.id, slug: "e2e-learn-archived-course-lesson" } },
+    update: { sectionId: archivedSection.id, title: "已发布章节（父课程归档）", summary: "父课程归档", content: "不应公开的正文", status: "PUBLISHED", publishedAt: PUBLISHED_AT, sortOrder: 0 },
+    create: { courseId: archivedCourse.id, sectionId: archivedSection.id, slug: "e2e-learn-archived-course-lesson", title: "已发布章节（父课程归档）", summary: "父课程归档", content: "不应公开的正文", status: "PUBLISHED", publishedAt: PUBLISHED_AT, sortOrder: 0 },
+  });
+
+  async function seedExercise(input: {
+    id: string;
+    type: "SINGLE_CHOICE" | "MULTIPLE_CHOICE" | "TRUE_FALSE" | "FILL_BLANK";
+    prompt: string;
+    explanation: string;
+    status: "DRAFT" | "PUBLISHED" | "ARCHIVED";
+    choices?: Array<{ content: string; isCorrect: boolean }>;
+    answerData?: Prisma.InputJsonValue;
+    sortOrder: number;
+  }) {
+    const exercise = await prisma.exercise.upsert({
+      where: { id: input.id },
+      update: {
+        type: input.type,
+        prompt: input.prompt,
+        explanation: input.explanation,
+        answerData: input.answerData ?? Prisma.DbNull,
+        status: input.status,
+        publishedAt: input.status === "PUBLISHED" ? PUBLISHED_AT : null,
+        version: 1,
+      },
+      create: {
+        id: input.id,
+        type: input.type,
+        prompt: input.prompt,
+        explanation: input.explanation,
+        answerData: input.answerData ?? Prisma.DbNull,
+        status: input.status,
+        publishedAt: input.status === "PUBLISHED" ? PUBLISHED_AT : null,
+        version: 1,
+      },
+    });
+    await prisma.exerciseChoice.deleteMany({ where: { exerciseId: exercise.id } });
+    if (input.choices?.length) {
+      await prisma.exerciseChoice.createMany({
+        data: input.choices.map((choice, index) => ({ exerciseId: exercise.id, content: choice.content, isCorrect: choice.isCorrect, sortOrder: index })),
+      });
+    }
+    await prisma.lessonExercise.upsert({
+      where: { lessonId_exerciseId: { lessonId: lessonOne.id, exerciseId: exercise.id } },
+      update: { courseId: course.id, sortOrder: input.sortOrder },
+      create: { courseId: course.id, lessonId: lessonOne.id, exerciseId: exercise.id, sortOrder: input.sortOrder },
+    });
+    return exercise;
+  }
+
+  await seedExercise({
+    id: E2E_EXERCISE_SINGLE_ID,
+    type: "SINGLE_CHOICE",
+    prompt: '以下哪一项是公开课程的主数据来源？<img src=x onerror="window.__exerciseXss=true">',
+    explanation: "课程结构由后台课程表提供，公开页面不保存冗余目录 JSON。",
+    status: "PUBLISHED",
+    choices: [
+      { content: "后台课程结构", isCorrect: true },
+      { content: "前端打包的 JSON", isCorrect: false },
+      { content: "浏览器 localStorage", isCorrect: false },
+    ],
+    sortOrder: 0,
+  });
+  await seedExercise({
+    id: E2E_EXERCISE_MULTI_ID,
+    type: "MULTIPLE_CHOICE",
+    prompt: "以下哪些字段不应出现在公开题面接口？",
+    explanation: "正确答案、解析与评分秘密字段只在后台/判题事务读取。",
+    status: "PUBLISHED",
+    choices: [
+      { content: "正确答案", isCorrect: true },
+      { content: "隐藏解析", isCorrect: true },
+      { content: "题干", isCorrect: false },
+      { content: "选项文本", isCorrect: false },
+    ],
+    sortOrder: 1,
+  });
+  await seedExercise({
+    id: E2E_EXERCISE_TRUE_FALSE_ID,
+    type: "TRUE_FALSE",
+    prompt: "匿名访客也可以阅读已发布课程并练习。",
+    explanation: "公开课程不要求登录；本轮只提供即时反馈，不保存历史成绩。",
+    status: "PUBLISHED",
+    answerData: { kind: "boolean", value: true },
+    sortOrder: 2,
+  });
+  await seedExercise({
+    id: E2E_EXERCISE_FILL_ID,
+    type: "FILL_BLANK",
+    prompt: "填空题：公开判题必须通过受限的____校验请求产生。",
+    explanation: "答案在服务端事务中读取，浏览器不会预加载完整答案。",
+    status: "PUBLISHED",
+    answerData: { kind: "fill", answers: ["服务端", "server"] },
+    sortOrder: 3,
+  });
+  await seedExercise({
+    id: E2E_EXERCISE_DRAFT_ID,
+    type: "SINGLE_CHOICE",
+    prompt: "草稿题目：不应出现在公开页面",
+    explanation: "草稿",
+    status: "DRAFT",
+    choices: [
+      { content: "草稿 A", isCorrect: true },
+      { content: "草稿 B", isCorrect: false },
+    ],
+    sortOrder: 4,
+  });
+  await seedExercise({
+    id: E2E_EXERCISE_ARCHIVED_ID,
+    type: "SINGLE_CHOICE",
+    prompt: "归档题目：不应出现在公开页面",
+    explanation: "归档",
+    status: "ARCHIVED",
+    choices: [
+      { content: "归档 A", isCorrect: true },
+      { content: "归档 B", isCorrect: false },
+    ],
+    sortOrder: 5,
+  });
+
+  console.log(`e2e learning seed: course=${course.id} lessons=${lessonOne.id},${lessonTwo.id} exercises=6`);
+}
+
 async function main() {
   const author = await prisma.user.upsert({
     where: { email: AUTHOR_EMAIL },
@@ -333,6 +636,8 @@ async function main() {
       { postId: searchSample.id, tagId: tags["e2e-search"]! },
     ],
   });
+
+  await seedLearning();
 
   const [users, categories, tagCount, postCount] = await Promise.all([
     prisma.user.count(),
