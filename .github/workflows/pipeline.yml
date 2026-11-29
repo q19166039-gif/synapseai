@@ -142,6 +142,14 @@ jobs:
         run: pnpm exec playwright install --with-deps firefox webkit
       - name: CSP enforce 三浏览器矩阵
         run: pnpm test:e2e:csp
+      - name: Mermaid 深浅色真实可读性三浏览器矩阵（F1 专项）
+        run: pnpm test:e2e:mermaid
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        if: always()
+        with:
+          name: p1-final-mermaid-screenshots
+          path: docs/p1-final/screenshots/
+          retention-days: 30
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         if: always()
         with:

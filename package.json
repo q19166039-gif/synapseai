@@ -38,7 +38,8 @@
     "arm64:check:build": "node scripts/build-arm64-check.mjs",
     "audit:prod": "pnpm audit --prod --audit-level high",
     "db:seed:e2e": "tsx prisma/seed-e2e.ts",
-    "test:e2e:csp": "playwright test --config playwright.csp.config.ts"
+    "test:e2e:csp": "playwright test --config playwright.csp.config.ts",
+    "test:e2e:mermaid": "playwright test --config playwright.mermaid.config.ts"
   },
   "dependencies": {
     "@prisma/adapter-pg": "7.10.1",

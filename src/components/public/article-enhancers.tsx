@@ -3,6 +3,8 @@
 import DOMPurify from "dompurify";
 import { useEffect } from "react";
 
+import { hasDangerousCss } from "@/lib/mermaid-css";
+
 /** Mermaid 输出是独立于正文的 SVG 边界：DOMPurify 先限制标签/属性/URI，再做 CSS 兜底。 */
 const SVG_SANITIZE_CONFIG = {
   USE_PROFILES: { svg: true, svgFilters: true },
@@ -55,10 +57,6 @@ function setButtonStatus(button: HTMLButtonElement, text: string, original: stri
   window.setTimeout(() => {
     button.textContent = original;
   }, 1600);
-}
-
-function hasDangerousCss(value: string): boolean {
-  return /url\s*\(|expression\s*\(|@import|javascript:|behavior\s*:|binding\s*:|var\s*\(/i.test(value);
 }
 
 /**
