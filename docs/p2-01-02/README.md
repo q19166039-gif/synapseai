@@ -30,8 +30,8 @@
 | 实体 | 作用 | 关键字段与约束 |
 |---|---|---|
 | `Course` | 课程 | `slug` 全局唯一；`status`；`difficulty`；`sortOrder`；整数 `version`；`publishedAt` |
-| `CourseSection` | 课程分组 | `courseId`；`(courseId, sortOrder)` 唯一；整数 `version` |
-| `Lesson` | 课程章节 | 同时保存 `courseId` 与 `sectionId`；`(courseId, slug)` 唯一；`(sectionId, sortOrder)` 唯一；`content`、`learningObjectives`、`estimatedMinutes`、`status`、`version`、`publishedAt` |
+| `CourseSection` | 课程分组 | `courseId`；`(courseId, id)` 复合唯一；`(courseId, sortOrder)` 唯一；整数 `version` |
+| `Lesson` | 课程章节 | 同时保存 `courseId` 与 `sectionId`；`(courseId, sectionId)` 复合外键指向 `course_sections(courseId, id)`；`(courseId, slug)` 唯一；`(sectionId, sortOrder)` 唯一；`content`、`learningObjectives`、`estimatedMinutes`、`status`、`version`、`publishedAt` |
 
 `CourseStatus = DRAFT | PUBLISHED | ARCHIVED`，课程与章节共用。章节独立于 `Post`，但复用现有 Markdown 渲染、安全清洗、Shiki、KaTeX 与 Mermaid 管线，没有第二套渲染实现。
 
@@ -94,7 +94,10 @@ stateDiagram-v2
 规则：
 
 - 课程发布要求至少 1 个课程分组 + 至少 1 个 `PUBLISHED` 章节。
-- 章节发布要求标题与正文非空；首次 `publishedAt` 写入后不重置。
+- `PUBLISHED` 课程不能归档最后一个已发布章节；必须先归档课程，或先发布其他章节。课程归档后允许归档最后章节。
+- 章节发布要求标题与正文非空；已发布章节显式保存时也必须保留非空正文；首次 `publishedAt` 写入后不重置。
+- 章节归档/恢复/重新发布只改状态，不写入正文、标题、摘要、学习目标或预计时间；首次发布草稿允许同时保存当前正文。
+- 课程与章节首次发布后冻结 slug，以 `publishedAt` 为持久化事实，不随当前状态解锁。
 - 课程归档不改变章节自身状态；公开查询必须同时命中“课程 PUBLISHED + 章节 PUBLISHED”，因此归档课程的全部章节立即不可公开访问。
 - 课程恢复为草稿后，原本已发布的章节仍保持 `PUBLISHED`，但不会因为课程恢复而自动公开；课程再次发布后才会重新对外可见。
 - 草稿章节不会因为课程发布而自动公开。
@@ -162,6 +165,7 @@ src/
 
 ## 6. 并发、完整性与安全
 
+- 所有课程/分组/章节写事务按固定顺序加锁：`courses → course_sections → lessons`；课程发布、章节最后归档、新增与排序共享课程级父锁，避免发布检查与归档竞争。
 - 所有正式更新使用 `updateMany({ where: { id, expectedVersion } })`；`count !== 1` 抛 `CONFLICT`，不覆盖他人修改。
 - 成功后 `version + 1`；章节编辑器收到新版本，冲突时保留本地正文并提示刷新或复制。
 - 排序在事务中执行，先 `SELECT ... FOR UPDATE` 锁定同课程/同分组的行，再将当前行移到临时 `maxSort + 1`，最后交换到目标位置；`(course_id, sort_order)` 与 `(section_id, sort_order)` 唯一约束防止重复位置。
@@ -177,7 +181,7 @@ src/
 - 已在隔离库 `synapseai_test` 与独立集成库 `synapseai_integration_test` 应用；生产库未应用。
 - 应用账户新增课程三表 `SELECT/INSERT/UPDATE/DELETE`；`audit_logs` 仍仅 `SELECT/INSERT`；`_prisma_migrations` 无任何权限；无 public schema `CREATE`。
 - 健康检查业务表从 7 张更新为 10 张（新增课程三表），`tests/integration/db.test.ts` 的表清单同步更新。
-- 应用账户真实 PostgreSQL 权限验证：`prisma/roles-check.ts` 9/9 通过，包含课程/分组/章节 CRUD 与审计不可 UPDATE/DELETE/TRUNCATE。
+- 应用账户真实 PostgreSQL 权限验证：`prisma/roles-check.ts` 10/10 通过，包含课程/分组/章节 CRUD、应用账户直接跨课程写入被复合外键拒绝、审计不可 UPDATE/DELETE/TRUNCATE。
 
 ## 8. 后台界面
 
@@ -216,10 +220,10 @@ src/
 | `tsc --noEmit` | **通过** | TypeScript strict |
 | `eslint .` | **通过** | 无告警输出 |
 | 单元测试 | **110/110 通过** | `vitest`，含课程校验 5 项 |
-| 真实 PostgreSQL 集成测试 | **67/67 通过** | 独立库 `synapseai_integration_test`，3 个迁移 |
-| 课程 E2E | **2/2 通过** | 创建课程/分组/章节/发布/归档/恢复、移动端预览、已发布章节禁 autosave |
+| 真实 PostgreSQL 集成测试 | **76/76 通过** | 独立库 `synapseai_integration_test`；含 C01 复合外键、C02 发布不变量并发、C03 状态转换、C04 并发新增/排序 |
+| 课程 E2E | **2/2 通过** | 创建课程/分组/章节/发布/归档/恢复、移动端预览、已发布章节禁 autosave、最后章节归档保护 |
 | 全量 Playwright E2E | **57/57 通过** | 含文章、认证、CSP、Mermaid、课程与第一阶段全部回归 |
-| 应用账户权限检查 | **9/9 通过** | 真实 PostgreSQL，应用账户连接 |
+| 应用账户权限检查 | **10/10 通过** | 真实 PostgreSQL，应用账户连接；含跨课程复合外键拒绝 |
 | `next build` | **通过** | standalone 构建；仅既有 workspace root / 多 lockfile 警告 |
 | 完整 GitHub CI | **12 个执行 job 全部成功，1 个发布 job skipped** | 代码提交 `864ff94` 的 run [46263782354](https://github.com/q19166039-gif/synapseai/actions/runs/46263782354)；文档补充提交后由 PR checks 重新跑同一 pipeline，以 PR 最新 checks 为准 |
 
@@ -236,9 +240,9 @@ src/
 
 1. **公开课程学习页未实现**：本批次只完成后台管理与公开查询服务；概念图中的课程目录/学习进度/课后练习属于后续批次。当前没有 `/courses/[slug]` 公开路由，不能把公开查询服务误认为已完成学习页。
 2. **课程/章节共用一个 `CourseStatus`**：当前状态集合完全一致；若未来章节需要独立状态（如 `SCHEDULED`），应拆为 `LessonStatus`，避免迁移时耦合。
-3. **跨父子一致性由服务层保证**：数据库有 `course_id`、`section_id` 外键，但没有复合外键强制“章节的 section 必须属于同一 course”。所有应用写入均校验；若未来允许直接 SQL 写入，建议增加复合唯一键/复合外键或触发器。
+3. **跨父子一致性已由数据库复合外键保证**：`CourseSection` 的 `(course_id, id)` 复合唯一与 `Lesson` 的 `(course_id, section_id)` 复合外键已落地；应用账户直接跨课程写入返回 `P2003`。
 4. **课程 `sortOrder` 无全局唯一约束**：课程列表按 `sortOrder` 排序，但当前没有课程拖拽排序入口；分组/章节位置有唯一约束。新增课程排序功能前应补充唯一性与并发策略。
-5. **已发布章节 slug 未冻结**：课程 slug 已冻结；章节公开路由尚未上线，当前允许修改 slug。上线公开章节 URL 后应增加“已发布章节禁止改 slug”的策略，避免链接失效。
+5. **公开章节路由尚未上线**：章节 slug 已按 `publishedAt` 冻结，但 `/courses/[slug]/lessons/[lessonSlug]` 仍属于后续批次；当前只提供公开查询服务。
 6. **排序仅上移/下移**：按方案优先可靠实现，未引入拖拽排序与复杂客户端状态。
 7. **无硬删除**：课程、分组、章节均通过归档/恢复管理生命周期；外键 `RESTRICT`。若未来需要清理测试数据，只能通过受控脚本，不开放后台删除。
 8. **测试环境差异**：仓库 `.env` 仍指向失效的 `127.0.0.1:5433`；本批次测试使用 `172.22.0.2:5432` 的隔离库。不要把本地 `.env` 直接用于迁移或生产。
@@ -255,7 +259,40 @@ src/
 6. `scripts/postgres/roles.sql`、`prisma/roles-check.ts`、`src/server/db/health.ts`：迁移权限与十表健康检查。
 7. `docs/DATABASE.md` 与 `docs/ARCHITECTURE.md`：ER、状态机、权限、模块边界是否与实现一致。
 
-## 13. PR 与 CI
+## 13. 第一轮审查整改（C01～C04）
+
+本轮只处理审查意见 C01～C04，未开发公开课程页、习题、学习进度、错题本、统计或 AI API，未修改文章编辑器、生产数据库/容器/网络，未启动 P2-03。
+
+### C01 数据库父子归属约束
+
+- `CourseSection` 增加 `@@unique([courseId, id])`，迁移中对应 `course_sections_course_id_id_key`。
+- `Lesson.section` 改为复合关系 `(courseId, sectionId) → course_sections(courseId, id)`；迁移中旧 `lessons_section_id_fkey` 替换为 `lessons_course_section_fkey`，保留 `lessons_course_id_fkey` 与 `ON DELETE RESTRICT`。
+- 0003 尚未部署生产，因此在本 PR 内修正；`0001_init`、`0002_auth` 未改写。
+- `prisma validate`、`prisma generate` 通过；应用账户直接跨课程写入由 `roles-check.ts` 验证被数据库拒绝（`P2003`）。
+
+### C02 发布不变量与父级锁
+
+- `PUBLISHED` 课程必须至少保留一个 `PUBLISHED` 章节；归档最后一个已发布章节会被拒绝，必须先归档课程。
+- 课程发布、章节发布/归档/恢复统一先锁课程，固定顺序 `课程 → 分组`，避免发布检查与最后章节归档并发竞争。
+- 课程 `ARCHIVED→PUBLISHED` 会重新检查分组数与已发布章节数，不能绕过空课程。
+- 真实 PostgreSQL 并发测试覆盖：课程发布 vs 最后章节归档、两个已发布章节同时归档、课程归档后归档最后章节、课程重新发布重新校验。
+
+### C03 状态转换与 slug 冻结
+
+- 所有最终为 `PUBLISHED` 的章节写入（含显式更新）都校验非空标题与正文。
+- 章节归档、恢复草稿、直接重新发布只更新状态与版本，不写入正文、标题、摘要、学习目标、预计时间；首次发布草稿允许同时保存正文。
+- 课程与章节以 `publishedAt` 冻结 slug；归档、恢复、重新发布均不能绕过。
+- 章节编辑器新增“恢复并发布”，归档/恢复按钮在有未保存更改时禁用；页面提示与 `publishedAt` 冻结状态同步。
+- 已发布章节仍禁止 autosave。
+
+### C04 新增与排序锁策略
+
+- 分组新增/排序、章节新增/排序均先锁所属课程，再锁所属分组，和 C02 使用一致锁顺序。
+- `createLesson` 与 `saveLesson` 新建分支共用 `createLessonRecord` 的排序分配与审计逻辑，不再保留两套实现。
+- 保留数据库 `(course_id, sort_order)`、`(section_id, sort_order)` 唯一约束；排序使用 `FOR UPDATE` + 临时位置 + 唯一约束兜底。
+- 真实 PostgreSQL 测试覆盖并发新增分组/章节、并发排序、新增与排序交错；允许明确业务冲突，不产生重复位置或数据丢失。
+
+## 14. PR 与 CI
 
 - PR：<https://github.com/q19166039-gif/synapseai/pull/17>
 - 代码提交 CI：run [46263782354](https://github.com/q19166039-gif/synapseai/actions/runs/46263782354)，12 个执行 job 全部成功，发布 job 按 PR 阶段跳过

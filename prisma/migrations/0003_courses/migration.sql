@@ -1,7 +1,8 @@
 -- P2-01 课程基础数据模型
 -- 独立向前迁移：只新增课程、分组、章节三张表，不修改任何 P1 既有表。
 -- 设计要点：
---   1. 章节同时保存 section_id 与 course_id，用 (course_id, slug) 唯一约束落实“章节 slug 在所属课程内唯一”。
+--   1. 章节同时保存 section_id 与 course_id，用 (course_id, slug) 唯一约束落实“章节 slug 在所属课程内唯一”，
+--      并用 (course_id, section_id) 复合外键强制“分组必须属于同一课程”，不能只靠服务层校验。
 --   2. 排序位置分别用 (course_id, sort_order) 与 (section_id, sort_order) 唯一约束兜底；
 --      服务层交换位置时先写入临时位置，再落最终位置。
 --   3. version 为整数乐观锁；正式修改必须带 expectedVersion。
@@ -79,6 +80,7 @@ CREATE UNIQUE INDEX "courses_slug_key" ON "courses"("slug");
 CREATE INDEX "courses_status_sort_order_idx" ON "courses"("status", "sort_order");
 CREATE INDEX "courses_updated_at_idx" ON "courses"("updated_at");
 
+CREATE UNIQUE INDEX "course_sections_course_id_id_key" ON "course_sections"("course_id", "id");
 CREATE UNIQUE INDEX "course_sections_course_id_sort_order_key" ON "course_sections"("course_id", "sort_order");
 CREATE INDEX "course_sections_course_id_idx" ON "course_sections"("course_id");
 
@@ -97,5 +99,5 @@ ALTER TABLE "lessons"
   FOREIGN KEY ("course_id") REFERENCES "courses"("id") ON DELETE RESTRICT ON UPDATE CASCADE;
 
 ALTER TABLE "lessons"
-  ADD CONSTRAINT "lessons_section_id_fkey"
-  FOREIGN KEY ("section_id") REFERENCES "course_sections"("id") ON DELETE RESTRICT ON UPDATE CASCADE;
+  ADD CONSTRAINT "lessons_course_section_fkey"
+  FOREIGN KEY ("course_id", "section_id") REFERENCES "course_sections"("course_id", "id") ON DELETE RESTRICT ON UPDATE CASCADE;

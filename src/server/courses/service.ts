@@ -176,6 +176,61 @@ function nextSortOrder(max: number | null | undefined, label: string): number {
   return max + 1;
 }
 
+/**
+ * 课程级父锁。所有课程/分组/章节写事务必须先取得该锁，
+ * 再按“课程 → 分组 → 章节”固定顺序获取下级锁，避免交叉死锁。
+ */
+async function lockCourse(tx: Prisma.TransactionClient, courseId: string): Promise<void> {
+  const rows = await tx.$queryRaw<Array<{ id: string }>>`
+    SELECT id FROM courses WHERE id = ${courseId}::uuid FOR UPDATE
+  `;
+  if (!rows[0]) throw new CourseError("NOT_FOUND", "课程不存在或已被删除");
+}
+
+/** 分组级锁；调用前必须已持有所属课程锁。 */
+async function lockSection(tx: Prisma.TransactionClient, courseId: string, sectionId: string): Promise<void> {
+  const rows = await tx.$queryRaw<Array<{ id: string }>>`
+    SELECT id FROM course_sections
+    WHERE id = ${sectionId}::uuid AND course_id = ${courseId}::uuid
+    FOR UPDATE
+  `;
+  if (!rows[0]) throw new CourseError("NOT_FOUND", "课程分组不存在，或不属于该课程");
+}
+
+type LessonCreateFields = LessonCreateInput & { content?: string; learningObjectives?: string };
+
+/**
+ * createLesson 与 saveLesson 新建分支共用同一排序分配与审计逻辑；
+ * 调用方负责先取得课程锁和分组锁。
+ */
+async function createLessonRecord(tx: Prisma.TransactionClient, input: LessonCreateFields, actor: Actor) {
+  const last = await tx.lesson.findFirst({
+    where: { sectionId: input.sectionId },
+    orderBy: { sortOrder: "desc" },
+    select: { sortOrder: true },
+  });
+  const lesson = await tx.lesson.create({
+    data: {
+      courseId: input.courseId,
+      sectionId: input.sectionId,
+      slug: input.slug,
+      title: input.title,
+      summary: input.summary || null,
+      content: input.content ?? "",
+      learningObjectives: input.learningObjectives || null,
+      estimatedMinutes: input.estimatedMinutes,
+      sortOrder: nextSortOrder(last?.sortOrder, "章节"),
+      status: CourseStatus.DRAFT,
+    },
+  });
+  await audit(tx, "course.lesson.create", "lesson", lesson.id, actor, {
+    courseId: input.courseId,
+    sectionId: input.sectionId,
+    slug: lesson.slug,
+  });
+  return lesson;
+}
+
 export async function getAdminCourseStats(): Promise<AdminCourseStats> {
   const prisma = getPrisma();
   const [total, published, draft, archived, sections, lessons] = await Promise.all([
@@ -365,11 +420,12 @@ export async function createCourse(input: CourseCreateInput, actor: Actor) {
 
 export async function updateCourse(input: CourseUpdateInput, actor: Actor) {
   return getPrisma().$transaction(async (tx) => {
+    await lockCourse(tx, input.id);
     const course = await requireCourse(tx, input.id);
     if (course.version !== input.expectedVersion) {
       throw new CourseError("CONFLICT", "课程已被其他操作更新，请刷新后重试");
     }
-    if (course.status === CourseStatus.PUBLISHED && course.slug !== input.slug) {
+    if (course.publishedAt !== null && course.slug !== input.slug) {
       throw new CourseError("STATUS", "已发布课程不能修改 slug，避免公开链接失效", "slug");
     }
     const now = new Date();
@@ -400,6 +456,7 @@ export async function updateCourse(input: CourseUpdateInput, actor: Actor) {
 
 export async function transitionCourse(input: CourseTransitionInput, actor: Actor) {
   return getPrisma().$transaction(async (tx) => {
+    await lockCourse(tx, input.id);
     const course = await requireCourse(tx, input.id);
     if (course.version !== input.expectedVersion) {
       throw new CourseError("CONFLICT", "课程已被其他操作更新，请刷新后重试");
@@ -453,7 +510,7 @@ export async function transitionCourse(input: CourseTransitionInput, actor: Acto
 
 export async function saveSection(input: SectionInput, actor: Actor) {
   return getPrisma().$transaction(async (tx) => {
-    await requireCourse(tx, input.courseId);
+    await lockCourse(tx, input.courseId);
     if (!input.id) {
       const last = await tx.courseSection.findFirst({
         where: { courseId: input.courseId },
@@ -497,7 +554,7 @@ export async function saveSection(input: SectionInput, actor: Actor) {
 
 async function moveSection(input: SectionMoveInput, actor: Actor) {
   return getPrisma().$transaction(async (tx) => {
-    await requireCourse(tx, input.courseId);
+    await lockCourse(tx, input.courseId);
     const rows = await tx.$queryRaw<Array<{ id: string; sort_order: number }>>`
       SELECT id, sort_order FROM course_sections
       WHERE course_id = ${input.courseId}::uuid
@@ -542,43 +599,18 @@ export async function moveSectionDown(input: SectionMoveInput, actor: Actor) {
 
 export async function createLesson(input: LessonCreateInput, actor: Actor) {
   return getPrisma().$transaction(async (tx) => {
-    await requireCourse(tx, input.courseId);
-    const sectionRows = await tx.$queryRaw<Array<{ id: string }>>`
-      SELECT id FROM course_sections
-      WHERE id = ${input.sectionId}::uuid AND course_id = ${input.courseId}::uuid
-      FOR UPDATE
-    `;
-    if (!sectionRows[0]) throw new CourseError("NOT_FOUND", "课程分组不存在，或不属于该课程");
-    const last = await tx.lesson.findFirst({
-      where: { sectionId: input.sectionId },
-      orderBy: { sortOrder: "desc" },
-      select: { sortOrder: true },
-    });
-    const lesson = await tx.lesson.create({
-      data: {
-        courseId: input.courseId,
-        sectionId: input.sectionId,
-        slug: input.slug,
-        title: input.title,
-        summary: input.summary || null,
-        estimatedMinutes: input.estimatedMinutes,
-        sortOrder: nextSortOrder(last?.sortOrder, "章节"),
-        status: CourseStatus.DRAFT,
-      },
-    });
-    await audit(tx, "course.lesson.create", "lesson", lesson.id, actor, {
-      courseId: input.courseId,
-      sectionId: input.sectionId,
-      slug: lesson.slug,
-    });
-    return lesson;
+    await lockCourse(tx, input.courseId);
+    await lockSection(tx, input.courseId, input.sectionId);
+    return createLessonRecord(tx, input, actor);
   });
 }
 
 export async function saveLesson(input: LessonSaveInput, actor: Actor) {
   return getPrisma().$transaction(async (tx) => {
-    await requireCourse(tx, input.courseId);
-    await requireSection(tx, input.courseId, input.sectionId);
+    // 统一父级锁：课程 → 分组；课程发布/归档与章节状态操作共用同一把锁。
+    await lockCourse(tx, input.courseId);
+    await lockSection(tx, input.courseId, input.sectionId);
+    const course = await requireCourse(tx, input.courseId);
     const now = new Date();
 
     if (!input.id) {
@@ -586,31 +618,7 @@ export async function saveLesson(input: LessonSaveInput, actor: Actor) {
       if (input.operation === "archive" || input.operation === "restore") {
         throw new CourseError("STATUS", "新章节不能执行归档或恢复");
       }
-      const last = await tx.lesson.findFirst({
-        where: { sectionId: input.sectionId },
-        orderBy: { sortOrder: "desc" },
-        select: { sortOrder: true },
-      });
-      const lesson = await tx.lesson.create({
-        data: {
-          courseId: input.courseId,
-          sectionId: input.sectionId,
-          slug: input.slug,
-          title: input.title,
-          summary: input.summary || null,
-          content: input.content,
-          learningObjectives: input.learningObjectives || null,
-          estimatedMinutes: input.estimatedMinutes,
-          sortOrder: nextSortOrder(last?.sortOrder, "章节"),
-          status: CourseStatus.DRAFT,
-        },
-      });
-      await audit(tx, "course.lesson.create", "lesson", lesson.id, actor, {
-        courseId: input.courseId,
-        sectionId: input.sectionId,
-        slug: lesson.slug,
-      });
-      return lesson;
+      return createLessonRecord(tx, input, actor);
     }
 
     const lesson = await tx.lesson.findFirst({ where: { id: input.id, courseId: input.courseId } });
@@ -620,35 +628,83 @@ export async function saveLesson(input: LessonSaveInput, actor: Actor) {
     if (lesson.version !== input.expectedVersion) {
       throw new CourseError("CONFLICT", "章节已被其他操作更新，请刷新或复制本地修改后重试");
     }
+    // 首次发布后以 publishedAt 作为持久化事实冻结 slug，归档/恢复/重新发布都不能绕过。
+    if (lesson.publishedAt !== null && input.slug !== lesson.slug) {
+      throw new CourseError("STATUS", "已发布章节不能修改 slug，避免公开链接失效", "slug");
+    }
 
     let status = lesson.status;
     let publishedAt = lesson.publishedAt;
     let action = "course.lesson.save";
+    let writeContent = false;
+    let writeStatus = false;
 
     if (input.operation === "autosave") {
       if (lesson.status !== CourseStatus.DRAFT) {
         throw new CourseError("STATUS", "只有草稿章节允许自动保存；已发布章节请显式更新");
       }
       action = "";
+      writeContent = true;
     } else if (input.operation === "publish") {
       if (lesson.status === CourseStatus.PUBLISHED) return lesson;
-      if (lesson.status === CourseStatus.ARCHIVED) throw new CourseError("STATUS", "归档章节请先恢复为草稿再发布");
-      if (!input.title.trim() || !input.content.trim()) {
-        throw new CourseError("VALIDATION", "发布前需要填写章节标题和正文");
+      if (lesson.status !== CourseStatus.DRAFT && lesson.status !== CourseStatus.ARCHIVED) {
+        throw new CourseError("STATUS", "当前章节状态不能发布");
       }
+      // 首次发布草稿允许同时保存当前正文；归档章节恢复发布只改状态，不写入正文/元数据。
+      writeContent = lesson.status === CourseStatus.DRAFT;
       status = CourseStatus.PUBLISHED;
       publishedAt = lesson.publishedAt ?? now;
       action = "course.lesson.publish";
+      writeStatus = true;
     } else if (input.operation === "archive") {
       if (lesson.status !== CourseStatus.PUBLISHED) throw new CourseError("STATUS", "只有已发布章节可以归档");
+      if (course.status === CourseStatus.PUBLISHED) {
+        const otherPublished = await tx.lesson.count({
+          where: { courseId: course.id, status: CourseStatus.PUBLISHED, id: { not: lesson.id } },
+        });
+        if (otherPublished === 0) {
+          throw new CourseError("CONFLICT", "已发布课程至少需要保留一个已发布章节；请先归档课程，或先发布其他章节");
+        }
+      }
       status = CourseStatus.ARCHIVED;
       action = "course.lesson.archive";
+      writeStatus = true;
     } else if (input.operation === "restore") {
       if (lesson.status !== CourseStatus.ARCHIVED) throw new CourseError("STATUS", "只有已归档章节可以恢复为草稿");
       status = CourseStatus.DRAFT;
       action = "course.lesson.restore";
-    } else if (lesson.status === CourseStatus.ARCHIVED) {
-      throw new CourseError("STATUS", "归档章节请先恢复为草稿再编辑");
+      writeStatus = true;
+    } else {
+      if (lesson.status === CourseStatus.ARCHIVED) {
+        throw new CourseError("STATUS", "归档章节请先恢复为草稿再编辑");
+      }
+      writeContent = true;
+    }
+
+    // 任何最终为 PUBLISHED 的写入都必须满足发布条件；显式更新已发布章节也不能清空正文。
+    if (status === CourseStatus.PUBLISHED) {
+      const title = writeContent ? input.title : lesson.title;
+      const content = writeContent ? input.content : lesson.content;
+      if (!title.trim() || !content.trim()) {
+        throw new CourseError("VALIDATION", "已发布章节必须保留非空标题和正文");
+      }
+    }
+
+    const data: Prisma.LessonUpdateManyMutationInput = {
+      version: { increment: 1 },
+      updatedAt: now,
+    };
+    if (writeContent) {
+      data.slug = input.slug;
+      data.title = input.title;
+      data.summary = input.summary || null;
+      data.content = input.content;
+      data.learningObjectives = input.learningObjectives || null;
+      data.estimatedMinutes = input.estimatedMinutes;
+    }
+    if (writeStatus) {
+      data.status = status;
+      if (status === CourseStatus.PUBLISHED) data.publishedAt = publishedAt;
     }
 
     const updated = await tx.lesson.updateMany({
@@ -658,18 +714,7 @@ export async function saveLesson(input: LessonSaveInput, actor: Actor) {
         sectionId: input.sectionId,
         version: input.expectedVersion,
       },
-      data: {
-        slug: input.slug,
-        title: input.title,
-        summary: input.summary || null,
-        content: input.content,
-        learningObjectives: input.learningObjectives || null,
-        estimatedMinutes: input.estimatedMinutes,
-        status,
-        publishedAt,
-        version: { increment: 1 },
-        updatedAt: now,
-      },
+      data,
     });
     if (updated.count !== 1) throw new CourseError("CONFLICT", "章节已被其他操作更新，请刷新后重试");
     if (action) {
@@ -688,8 +733,8 @@ export async function saveLesson(input: LessonSaveInput, actor: Actor) {
 
 async function moveLesson(input: LessonMoveInput, actor: Actor) {
   return getPrisma().$transaction(async (tx) => {
-    await requireCourse(tx, input.courseId);
-    await requireSection(tx, input.courseId, input.sectionId);
+    await lockCourse(tx, input.courseId);
+    await lockSection(tx, input.courseId, input.sectionId);
     const rows = await tx.$queryRaw<Array<{ id: string; sort_order: number }>>`
       SELECT id, sort_order FROM lessons
       WHERE section_id = ${input.sectionId}::uuid AND course_id = ${input.courseId}::uuid

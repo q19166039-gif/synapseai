@@ -389,3 +389,462 @@ describe("排序与公开查询隔离", () => {
     expect(actions.has("course.restore")).toBe(true);
   });
 });
+
+/**
+ * C01～C04 整改回归：真实 PostgreSQL 约束、父级锁、状态转换与并发。
+ */
+
+type SeedLesson = { status: CourseStatus; content?: string };
+
+async function seedCourse(label: string, courseStatus: CourseStatus, lessonSpecs: SeedLesson[]) {
+  const course = await createCourse(
+    {
+      title: `整改夹具 ${label}`,
+      slug: `${suffix}-${label}`,
+      summary: "C01-C04",
+      description: "C01-C04",
+      difficulty: "BEGINNER",
+      sortOrder: 0,
+    },
+    actor,
+  );
+  courseIds.push(course.id);
+  const section = await saveSection({ courseId: course.id, title: `分组 ${label}`, summary: "" }, actor);
+  const lessons = [];
+  for (const [index, spec] of lessonSpecs.entries()) {
+    const publishedAt = spec.status === CourseStatus.DRAFT ? null : new Date();
+    lessons.push(
+      await prisma.lesson.create({
+        data: {
+          courseId: course.id,
+          sectionId: section.id,
+          slug: `${label}-lesson-${index + 1}`,
+          title: `章节 ${label}-${index + 1}`,
+          content: spec.content ?? `正文 ${label}-${index + 1}`,
+          sortOrder: index,
+          status: spec.status,
+          publishedAt,
+        },
+      }),
+    );
+  }
+  await prisma.course.update({
+    where: { id: course.id },
+    data: {
+      status: courseStatus,
+      publishedAt: courseStatus === CourseStatus.DRAFT ? null : new Date("2026-01-01T00:00:00.000Z"),
+    },
+  });
+  const refreshed = await prisma.course.findUniqueOrThrow({ where: { id: course.id } });
+  return { course: refreshed, section, lessons };
+}
+
+describe("C01 父子归属复合约束", () => {
+  it("真实 PostgreSQL 拒绝跨课程章节写入，服务层返回明确校验错误", async () => {
+    const first = await seedCourse("c01-a", CourseStatus.DRAFT, [{ status: CourseStatus.DRAFT }]);
+    const second = await seedCourse("c01-b", CourseStatus.DRAFT, [{ status: CourseStatus.DRAFT }]);
+
+    await expect(
+      prisma.lesson.create({
+        data: {
+          courseId: first.course.id,
+          sectionId: second.section.id,
+          slug: "cross-course-direct",
+          title: "跨课程直接写入",
+          content: "body",
+          sortOrder: 10,
+        },
+      }),
+    ).rejects.toMatchObject({ code: "P2003" });
+
+    await expect(
+      saveLesson(
+        {
+          id: first.lessons[0]!.id,
+          courseId: first.course.id,
+          sectionId: second.section.id,
+          expectedVersion: first.lessons[0]!.version,
+          title: first.lessons[0]!.title,
+          slug: first.lessons[0]!.slug,
+          summary: "",
+          content: "跨课程服务层写入",
+          learningObjectives: "",
+          estimatedMinutes: 10,
+          operation: "save",
+          csrfToken: dummyCsrf,
+        },
+        actor,
+      ),
+    ).rejects.toMatchObject({ code: "NOT_FOUND" });
+  });
+});
+
+describe("C02 发布不变量与父级锁并发", () => {
+  it("课程发布与最后章节归档并发时，最终状态始终满足至少一个已发布章节", async () => {
+    const fixture = await seedCourse("c02-race", CourseStatus.DRAFT, [{ status: CourseStatus.PUBLISHED }]);
+    const [publishResult, archiveResult] = await Promise.allSettled([
+      transitionCourse({ id: fixture.course.id, expectedVersion: fixture.course.version, operation: "publish" }, actor),
+      saveLesson(
+        {
+          id: fixture.lessons[0]!.id,
+          courseId: fixture.course.id,
+          sectionId: fixture.section.id,
+          expectedVersion: fixture.lessons[0]!.version,
+          title: "试图归档最后章节",
+          slug: fixture.lessons[0]!.slug,
+          summary: "",
+          content: "不应写入",
+          learningObjectives: "",
+          estimatedMinutes: 10,
+          operation: "archive",
+          csrfToken: dummyCsrf,
+        },
+        actor,
+      ),
+    ]);
+    expect([publishResult.status, archiveResult.status].filter((item) => item === "fulfilled")).toHaveLength(1);
+
+    const course = await prisma.course.findUniqueOrThrow({ where: { id: fixture.course.id } });
+    const lesson = await prisma.lesson.findUniqueOrThrow({ where: { id: fixture.lessons[0]!.id } });
+    if (course.status === CourseStatus.PUBLISHED) {
+      expect(lesson.status).toBe(CourseStatus.PUBLISHED);
+    } else {
+      expect(course.status).toBe(CourseStatus.DRAFT);
+      expect(lesson.status).toBe(CourseStatus.ARCHIVED);
+    }
+  });
+
+  it("两个已发布章节同时归档只允许一个成功，课程仍保留已发布章节", async () => {
+    const fixture = await seedCourse("c02-two", CourseStatus.PUBLISHED, [
+      { status: CourseStatus.PUBLISHED },
+      { status: CourseStatus.PUBLISHED },
+    ]);
+    const results = await Promise.allSettled(
+      fixture.lessons.map((lesson) =>
+        saveLesson(
+          {
+            id: lesson.id,
+            courseId: fixture.course.id,
+            sectionId: fixture.section.id,
+            expectedVersion: lesson.version,
+            title: lesson.title,
+            slug: lesson.slug,
+            summary: "",
+            content: "不应写入",
+            learningObjectives: "",
+            estimatedMinutes: 10,
+            operation: "archive",
+            csrfToken: dummyCsrf,
+          },
+          actor,
+        ),
+      ),
+    );
+    expect(results.filter((item) => item.status === "fulfilled")).toHaveLength(1);
+    const after = await prisma.lesson.findMany({ where: { courseId: fixture.course.id }, select: { status: true } });
+    expect(after.filter((item) => item.status === CourseStatus.PUBLISHED)).toHaveLength(1);
+    expect(after.filter((item) => item.status === CourseStatus.ARCHIVED)).toHaveLength(1);
+  });
+
+  it("课程归档后允许归档最后章节；重新发布课程会重新校验并拒绝空课程", async () => {
+    const fixture = await seedCourse("c02-archived", CourseStatus.ARCHIVED, [{ status: CourseStatus.PUBLISHED }]);
+    const archivedCourseVersion = fixture.course.version;
+    const archived = await saveLesson(
+      {
+        id: fixture.lessons[0]!.id,
+        courseId: fixture.course.id,
+        sectionId: fixture.section.id,
+        expectedVersion: fixture.lessons[0]!.version,
+        title: fixture.lessons[0]!.title,
+        slug: fixture.lessons[0]!.slug,
+        summary: "",
+        content: "不应写入",
+        learningObjectives: "",
+        estimatedMinutes: 10,
+        operation: "archive",
+        csrfToken: dummyCsrf,
+      },
+      actor,
+    );
+    expect(archived.status).toBe(CourseStatus.ARCHIVED);
+
+    await expect(
+      transitionCourse(
+        { id: fixture.course.id, expectedVersion: archivedCourseVersion, operation: "publish" },
+        actor,
+      ),
+    ).rejects.toMatchObject({ code: "STATUS" });
+
+    const republishedLesson = await saveLesson(
+      {
+        id: fixture.lessons[0]!.id,
+        courseId: fixture.course.id,
+        sectionId: fixture.section.id,
+        expectedVersion: archived.version,
+        title: "不应写入的标题",
+        slug: archived.slug,
+        summary: "",
+        content: "不应写入的正文",
+        learningObjectives: "",
+        estimatedMinutes: 10,
+        operation: "publish",
+        csrfToken: dummyCsrf,
+      },
+      actor,
+    );
+    expect(republishedLesson.status).toBe(CourseStatus.PUBLISHED);
+    expect(republishedLesson.content).toBe(fixture.lessons[0]!.content);
+
+    const course = await prisma.course.findUniqueOrThrow({ where: { id: fixture.course.id } });
+    const published = await transitionCourse(
+      { id: course.id, expectedVersion: course.version, operation: "publish" },
+      actor,
+    );
+    expect(published.status).toBe(CourseStatus.PUBLISHED);
+  });
+});
+
+describe("C03 发布内容、slug 冻结与状态转换", () => {
+  it("已发布章节显式保存空正文被拒绝，正文与版本不变", async () => {
+    const fixture = await seedCourse("c03-empty", CourseStatus.PUBLISHED, [
+      { status: CourseStatus.PUBLISHED, content: "原始正文" },
+    ]);
+    const lesson = fixture.lessons[0]!;
+    await expect(
+      saveLesson(
+        {
+          id: lesson.id,
+          courseId: fixture.course.id,
+          sectionId: fixture.section.id,
+          expectedVersion: lesson.version,
+          title: lesson.title,
+          slug: lesson.slug,
+          summary: "",
+          content: "   ",
+          learningObjectives: "",
+          estimatedMinutes: 10,
+          operation: "save",
+          csrfToken: dummyCsrf,
+        },
+        actor,
+      ),
+    ).rejects.toMatchObject({ code: "VALIDATION" });
+    const after = await prisma.lesson.findUniqueOrThrow({ where: { id: lesson.id } });
+    expect(after.content).toBe("原始正文");
+    expect(after.version).toBe(lesson.version);
+  });
+
+  it("归档、恢复、重新发布只改状态，保留首次 publishedAt、正文与 slug；恢复草稿后仍冻结 slug", async () => {
+    const fixture = await seedCourse("c03-state", CourseStatus.PUBLISHED, [
+      { status: CourseStatus.PUBLISHED, content: "原始正文 A" },
+      { status: CourseStatus.PUBLISHED, content: "原始正文 B" },
+    ]);
+    const target = fixture.lessons[0]!;
+    const originalPublishedAt = target.publishedAt;
+    const originalTitle = target.title;
+    const originalContent = target.content;
+
+    const archived = await saveLesson(
+      {
+        id: target.id,
+        courseId: fixture.course.id,
+        sectionId: fixture.section.id,
+        expectedVersion: target.version,
+        title: "归档时不应写入标题",
+        slug: target.slug,
+        summary: "归档时不应写入摘要",
+        content: "归档时不应写入正文",
+        learningObjectives: "归档时不应写入目标",
+        estimatedMinutes: 99,
+        operation: "archive",
+        csrfToken: dummyCsrf,
+      },
+      actor,
+    );
+    expect(archived.status).toBe(CourseStatus.ARCHIVED);
+    expect(archived.title).toBe(originalTitle);
+    expect(archived.content).toBe(originalContent);
+    expect(archived.publishedAt?.toISOString()).toBe(originalPublishedAt?.toISOString());
+
+    const republishedFromArchived = await saveLesson(
+      {
+        id: target.id,
+        courseId: fixture.course.id,
+        sectionId: fixture.section.id,
+        expectedVersion: archived.version,
+        title: "归档恢复发布不应写入标题",
+        slug: target.slug,
+        summary: "归档恢复发布不应写入摘要",
+        content: "归档恢复发布不应写入正文",
+        learningObjectives: "归档恢复发布不应写入目标",
+        estimatedMinutes: 99,
+        operation: "publish",
+        csrfToken: dummyCsrf,
+      },
+      actor,
+    );
+    expect(republishedFromArchived.status).toBe(CourseStatus.PUBLISHED);
+    expect(republishedFromArchived.title).toBe(originalTitle);
+    expect(republishedFromArchived.content).toBe(originalContent);
+    expect(republishedFromArchived.publishedAt?.toISOString()).toBe(originalPublishedAt?.toISOString());
+    expect(republishedFromArchived.estimatedMinutes).toBe(target.estimatedMinutes);
+
+    const archivedAgain = await saveLesson(
+      {
+        id: target.id,
+        courseId: fixture.course.id,
+        sectionId: fixture.section.id,
+        expectedVersion: republishedFromArchived.version,
+        title: "再次归档不应写入标题",
+        slug: target.slug,
+        summary: "再次归档不应写入摘要",
+        content: "再次归档不应写入正文",
+        learningObjectives: "再次归档不应写入目标",
+        estimatedMinutes: 99,
+        operation: "archive",
+        csrfToken: dummyCsrf,
+      },
+      actor,
+    );
+    expect(archivedAgain.status).toBe(CourseStatus.ARCHIVED);
+
+    const restored = await saveLesson(
+      {
+        id: target.id,
+        courseId: fixture.course.id,
+        sectionId: fixture.section.id,
+        expectedVersion: archivedAgain.version,
+        title: "恢复时不应写入标题",
+        slug: target.slug,
+        summary: "恢复时不应写入摘要",
+        content: "恢复时不应写入正文",
+        learningObjectives: "恢复时不应写入目标",
+        estimatedMinutes: 99,
+        operation: "restore",
+        csrfToken: dummyCsrf,
+      },
+      actor,
+    );
+    expect(restored.status).toBe(CourseStatus.DRAFT);
+    expect(restored.title).toBe(originalTitle);
+    expect(restored.content).toBe(originalContent);
+    expect(restored.publishedAt?.toISOString()).toBe(originalPublishedAt?.toISOString());
+
+    await expect(
+      saveLesson(
+        {
+          id: target.id,
+          courseId: fixture.course.id,
+          sectionId: fixture.section.id,
+          expectedVersion: restored.version,
+          title: restored.title,
+          slug: "changed-after-restore",
+          summary: "",
+          content: restored.content,
+          learningObjectives: "",
+          estimatedMinutes: 10,
+          operation: "save",
+          csrfToken: dummyCsrf,
+        },
+        actor,
+      ),
+    ).rejects.toMatchObject({ code: "STATUS" });
+  });
+
+  it("课程首次发布后归档再恢复，仍拒绝修改 slug", async () => {
+    const fixture = await seedCourse("c03-slug", CourseStatus.PUBLISHED, [{ status: CourseStatus.PUBLISHED }]);
+    const archived = await transitionCourse(
+      { id: fixture.course.id, expectedVersion: fixture.course.version, operation: "archive" },
+      actor,
+    );
+    const restored = await transitionCourse(
+      { id: archived.id, expectedVersion: archived.version, operation: "restore" },
+      actor,
+    );
+    await expect(
+      updateCourse(
+        {
+          id: restored.id,
+          expectedVersion: restored.version,
+          title: restored.title,
+          slug: `${fixture.course.slug}-changed`,
+          summary: "",
+          description: "",
+          difficulty: "BEGINNER",
+          sortOrder: 0,
+        },
+        actor,
+      ),
+    ).rejects.toMatchObject({ code: "STATUS" });
+  });
+});
+
+describe("C04 新增与排序统一父级锁", () => {
+  it("并发新增分组与章节各自得到唯一排序位置，不丢记录", async () => {
+    const fixture = await seedCourse("c04-create", CourseStatus.DRAFT, []);
+    const sectionResults = await Promise.allSettled([
+      saveSection({ courseId: fixture.course.id, title: "并发分组 1", summary: "" }, actor),
+      saveSection({ courseId: fixture.course.id, title: "并发分组 2", summary: "" }, actor),
+    ]);
+    expect(sectionResults.filter((item) => item.status === "fulfilled")).toHaveLength(2);
+    const sections = await prisma.courseSection.findMany({ where: { courseId: fixture.course.id }, orderBy: { sortOrder: "asc" } });
+    expect(sections).toHaveLength(3);
+    expect(new Set(sections.map((item) => item.sortOrder)).size).toBe(3);
+
+    const targetSection = fixture.section;
+    const lessonResults = await Promise.allSettled([
+      createLesson(
+        { courseId: fixture.course.id, sectionId: targetSection.id, title: "并发章节 1", slug: "c04-lesson-1", summary: "", estimatedMinutes: 10 },
+        actor,
+      ),
+      createLesson(
+        { courseId: fixture.course.id, sectionId: targetSection.id, title: "并发章节 2", slug: "c04-lesson-2", summary: "", estimatedMinutes: 10 },
+        actor,
+      ),
+    ]);
+    expect(lessonResults.filter((item) => item.status === "fulfilled")).toHaveLength(2);
+    const lessons = await prisma.lesson.findMany({
+      where: { courseId: fixture.course.id, sectionId: targetSection.id },
+      orderBy: { sortOrder: "asc" },
+    });
+    expect(lessons).toHaveLength(2);
+    expect(new Set(lessons.map((item) => item.sortOrder)).size).toBe(2);
+  });
+
+  it("并发排序与新增/排序交错时，集合完整且位置唯一", async () => {
+    const fixture = await seedCourse("c04-move", CourseStatus.DRAFT, [
+      { status: CourseStatus.DRAFT },
+      { status: CourseStatus.DRAFT },
+      { status: CourseStatus.DRAFT },
+    ]);
+    const [first, second, third] = fixture.lessons;
+    const sortResults = await Promise.allSettled([
+      moveLessonDown({ courseId: fixture.course.id, sectionId: fixture.section.id, id: first!.id, direction: "down" }, actor),
+      moveLessonDown({ courseId: fixture.course.id, sectionId: fixture.section.id, id: second!.id, direction: "down" }, actor),
+    ]);
+    expect(sortResults.filter((item) => item.status === "fulfilled")).toHaveLength(2);
+    let rows = await prisma.lesson.findMany({
+      where: { courseId: fixture.course.id, sectionId: fixture.section.id },
+      orderBy: { sortOrder: "asc" },
+    });
+    expect(rows).toHaveLength(3);
+    expect(new Set(rows.map((item) => item.sortOrder)).size).toBe(3);
+
+    const [created, moved] = await Promise.allSettled([
+      createLesson(
+        { courseId: fixture.course.id, sectionId: fixture.section.id, title: "交错新增", slug: "c04-interleaved", summary: "", estimatedMinutes: 10 },
+        actor,
+      ),
+      moveLessonDown({ courseId: fixture.course.id, sectionId: fixture.section.id, id: first!.id, direction: "down" }, actor),
+    ]);
+    expect(created.status).toBe("fulfilled");
+    expect(moved.status).toBe("fulfilled");
+    rows = await prisma.lesson.findMany({
+      where: { courseId: fixture.course.id, sectionId: fixture.section.id },
+      orderBy: { sortOrder: "asc" },
+    });
+    expect(rows).toHaveLength(4);
+    expect(new Set(rows.map((item) => item.sortOrder)).size).toBe(4);
+    expect(rows.map((item) => item.slug)).toEqual(expect.arrayContaining([first!.slug, second!.slug, third!.slug, "c04-interleaved"]));
+  });
+});

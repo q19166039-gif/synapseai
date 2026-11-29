@@ -71,6 +71,7 @@ export interface LessonEditorProps {
     status: CourseStatus;
     version: number;
     updatedAt: string;
+    publishedAt: string | null;
     course: { id: string; slug: string; title: string; status: CourseStatus };
     section: { id: string; title: string };
   };
@@ -86,6 +87,7 @@ export function LessonEditor({ lesson, csrfToken }: LessonEditorProps) {
   const [learningObjectives, setLearningObjectives] = useState(lesson.learningObjectives ?? "");
   const [estimatedMinutes, setEstimatedMinutes] = useState(lesson.estimatedMinutes);
   const [status, setStatus] = useState<CourseStatus>(lesson.status);
+  const [slugFrozen, setSlugFrozen] = useState(lesson.publishedAt !== null);
   const [version, setVersion] = useState(lesson.version);
   const [updatedAt, setUpdatedAt] = useState<string>(lesson.updatedAt);
   const [savedAt, setSavedAt] = useState<Date | null>(new Date(lesson.updatedAt));
@@ -115,6 +117,7 @@ export function LessonEditor({ lesson, csrfToken }: LessonEditorProps) {
   const draftKey = `${DRAFT_KEY_PREFIX}${lesson.id}`;
   const editable = status !== CourseStatus.ARCHIVED;
   const contentBytes = byteLength(content);
+  const slugLocked = slugFrozen;
 
   const markDirty = useCallback(() => {
     revisionRef.current += 1;
@@ -285,6 +288,10 @@ export function LessonEditor({ lesson, csrfToken }: LessonEditorProps) {
         setError("只有草稿章节允许自动保存；已发布章节请点击“保存更新”。");
         return false;
       }
+      if ((operation === "archive" || operation === "restore") && dirtyRef.current) {
+        setError("有未保存更改，请先保存或刷新页面后再执行状态操作。");
+        return false;
+      }
 
       const requestRevision = revisionRef.current;
       savingRef.current = true;
@@ -320,7 +327,10 @@ export function LessonEditor({ lesson, csrfToken }: LessonEditorProps) {
           return false;
         }
         if (result.version) setVersion(result.version);
-        if (result.status) setStatus(result.status);
+        if (result.status) {
+          setStatus(result.status);
+          if (result.status === CourseStatus.PUBLISHED) setSlugFrozen(true);
+        }
         if (result.updatedAt) {
           setUpdatedAt(result.updatedAt);
           setSavedAt(new Date(result.updatedAt));
@@ -497,12 +507,12 @@ export function LessonEditor({ lesson, csrfToken }: LessonEditorProps) {
                     id="lesson-slug"
                     value={slug}
                     onChange={(event) => change(setSlug, event.target.value)}
-                    disabled={!editable}
+                    disabled={!editable || slugLocked}
                     maxLength={160}
                     className="h-10 min-w-0 flex-1 border-0 bg-transparent px-1 font-mono text-xs outline-none disabled:opacity-60"
                   />
                 </div>
-                <p className="admin-hint">同一课程内唯一；发布后保持稳定。</p>
+                <p className="admin-hint">{slugLocked ? "首次发布后 slug 已冻结；归档或恢复草稿都不会解锁。" : "同一课程内唯一；首次发布后冻结。"}</p>
               </div>
             </div>
 
@@ -569,16 +579,22 @@ export function LessonEditor({ lesson, csrfToken }: LessonEditorProps) {
                 </Button>
               ) : null}
               {status === CourseStatus.PUBLISHED ? (
-                <Button type="button" variant="outline" size="sm" onClick={() => void persist("archive")} disabled={busy !== null}>
+                <Button type="button" variant="outline" size="sm" onClick={() => void persist("archive")} disabled={busy !== null || dirty}>
                   <Archive className="h-3.5 w-3.5" aria-hidden />
                   归档章节
                 </Button>
               ) : null}
               {status === CourseStatus.ARCHIVED ? (
-                <Button type="button" variant="outline" size="sm" onClick={() => void persist("restore")} disabled={busy !== null}>
-                  <RotateCcw className="h-3.5 w-3.5" aria-hidden />
-                  恢复为草稿
-                </Button>
+                <>
+                  <Button type="button" variant="outline" size="sm" onClick={() => void persist("restore")} disabled={busy !== null || dirty}>
+                    <RotateCcw className="h-3.5 w-3.5" aria-hidden />
+                    恢复为草稿
+                  </Button>
+                  <Button type="button" variant="outline" size="sm" onClick={() => void persist("publish")} disabled={busy !== null || dirty || !content.trim()}>
+                    <Send className="h-3.5 w-3.5" aria-hidden />
+                    恢复并发布
+                  </Button>
+                </>
               ) : null}
               <span className="ml-auto text-[10px] text-[color:var(--muted)]">
                 {stateLabel(saveState, savedAt)}
@@ -587,12 +603,12 @@ export function LessonEditor({ lesson, csrfToken }: LessonEditorProps) {
             </div>
             {status === CourseStatus.PUBLISHED ? (
               <p className="rounded-md border border-amber-300/70 bg-amber-50 px-2.5 py-2 text-[10px] leading-5 text-amber-800 dark:border-amber-700/60 dark:bg-amber-950/30 dark:text-amber-200">
-                已发布章节不会自动保存。修改后请使用“保存更新”，服务端会校验版本号并写审计。
+                已发布章节不会自动保存。修改后请使用“保存更新”，服务端会校验版本号并写审计；有未保存更改时不能归档。
               </p>
             ) : null}
             {status === CourseStatus.ARCHIVED ? (
               <p className="rounded-md border border-slate-300/70 bg-slate-50 px-2.5 py-2 text-[10px] leading-5 text-slate-700 dark:border-slate-700/60 dark:bg-slate-950/30 dark:text-slate-300">
-                归档章节只读；恢复为草稿后才能继续编辑。
+                归档章节只读；可恢复为草稿后编辑，也可直接“恢复并发布”。状态操作不会写入正文或元数据。
               </p>
             ) : null}
           </section>

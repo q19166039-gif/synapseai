@@ -13,6 +13,7 @@ const LESSON_SLUG = `api-communication-${suffix}`;
 const COURSE_TITLE = "软件架构设计入门（P2 验收）";
 const LESSON_TITLE = "第七课：API 与网络通信";
 let courseId = "";
+let lessonId = "";
 
 test.beforeAll(() => {
   mkdirSync(SHOT_DIR, { recursive: true });
@@ -66,7 +67,7 @@ test("后台课程创建、分组、章节编辑与发布", async ({ page }) => 
   await section.getByLabel("新章节 slug").fill(LESSON_SLUG);
   await section.getByRole("button", { name: "创建草稿" }).click();
   await expect(page).toHaveURL(new RegExp(`/admin/courses/${courseId}/lessons/[0-9a-f-]{36}`), { timeout: 30_000 });
-  const lessonId = page.url().match(/\/lessons\/([0-9a-f-]{36})/)![1];
+  lessonId = page.url().match(/\/lessons\/([0-9a-f-]{36})/)![1]!;
   expect(lessonId).toMatch(/^[0-9a-f-]{36}$/);
 
   await expect(page.getByRole("heading", { name: LESSON_TITLE })).toBeVisible();
@@ -170,7 +171,7 @@ test("已发布章节禁止自动保存，显式更新与归档恢复", async ({
 
     const leaked = `${beforeContent}\n\n自动保存不应写入 ${suffix}`;
     await page.fill('textarea[aria-label="Markdown 源码"]', leaked);
-    await expect(page.getByText("有未保存更改")).toBeVisible();
+    await expect(page.getByText("有未保存更改").first()).toBeVisible();
     await page.waitForTimeout(2_600);
 
     const afterWait = await db.query<{ content: string; version: number }>(
@@ -194,22 +195,28 @@ test("已发布章节禁止自动保存，显式更新与归档恢复", async ({
     await db.end().catch(() => {});
   }
 
+  // C02：PUBLISHED 课程不能直接归档最后一个已发布章节，必须先归档课程。
   await page.getByRole("button", { name: "归档章节" }).click();
-  await expect(page.getByRole("button", { name: "恢复为草稿" })).toBeVisible({ timeout: 30_000 });
-  await expect(page.getByText(/归档章节只读/)).toBeVisible();
-  await expect(page.locator("#lesson-title")).toBeDisabled();
-
-  await page.getByRole("button", { name: "恢复为草稿" }).click();
-  await expect(page.getByRole("button", { name: "保存草稿" })).toBeVisible({ timeout: 30_000 });
-  await expect(page.locator("#lesson-title")).toBeEnabled();
-  await page.getByRole("button", { name: "发布章节" }).click();
-  await expect(page.getByRole("button", { name: "保存更新" })).toBeVisible({ timeout: 30_000 });
+  await expect(page.getByText(/至少需要保留一个已发布章节/)).toBeVisible({ timeout: 30_000 });
+  await expect(page.getByRole("button", { name: "保存更新" })).toBeVisible();
 
   await page.goto(`/admin/courses/${courseId}`);
   await page.getByRole("button", { name: "归档课程" }).click();
   await expect(page.getByRole("button", { name: "恢复为草稿" }).first()).toBeVisible({ timeout: 30_000 });
   await expect(page.getByText("已归档", { exact: true }).first()).toBeVisible();
 
+  // 课程归档后允许归档最后章节；随后直接 ARCHIVED → PUBLISHED。
+  await page.goto(`/admin/courses/${courseId}/lessons/${lessonId}`);
+  await page.getByRole("button", { name: "归档章节" }).click();
+  await expect(page.getByRole("button", { name: "恢复为草稿" })).toBeVisible({ timeout: 30_000 });
+  await expect(page.getByRole("button", { name: "恢复并发布" })).toBeVisible();
+  await expect(page.getByText(/归档章节只读/)).toBeVisible();
+  await expect(page.locator("#lesson-title")).toBeDisabled();
+
+  await page.getByRole("button", { name: "恢复并发布" }).click();
+  await expect(page.getByRole("button", { name: "保存更新" })).toBeVisible({ timeout: 30_000 });
+
+  await page.goto(`/admin/courses/${courseId}`);
   await page.getByRole("button", { name: "恢复为草稿" }).first().click();
   await expect(page.getByRole("button", { name: "发布课程" })).toBeVisible({ timeout: 30_000 });
   await page.getByRole("button", { name: "发布课程" }).click();

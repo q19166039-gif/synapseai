@@ -91,8 +91,8 @@ export default async function AdminCourseDetailPage({
         {course.publishedAt ? (
           <span className="text-[11px] text-[color:var(--muted)]">首发 {formatAdminDateTime(course.publishedAt)}</span>
         ) : null}
-        {course.status === CourseStatus.PUBLISHED ? (
-          <span className="ml-auto text-[11px] text-[color:var(--muted)]">公开链接已锁定；归档后公开查询会同时隐藏全课程。</span>
+        {course.publishedAt !== null ? (
+          <span className="ml-auto text-[11px] text-[color:var(--muted)]">首发后 slug 已冻结；归档后公开查询会同时隐藏全课程。</span>
         ) : null}
       </div>
 
@@ -125,10 +125,10 @@ export default async function AdminCourseDetailPage({
                     required
                     maxLength={160}
                     defaultValue={course.slug}
-                    readOnly={course.status === CourseStatus.PUBLISHED}
+                    readOnly={course.publishedAt !== null}
                     className="admin-input font-mono text-xs"
                   />
-                  <p className="admin-hint">{course.status === CourseStatus.PUBLISHED ? "已发布课程不可修改 slug。" : "全站唯一；只允许小写字母、数字和单个连字符。"}</p>
+                  <p className="admin-hint">{course.publishedAt !== null ? "首次发布后 slug 已冻结；归档或恢复不会解锁。" : "全站唯一；只允许小写字母、数字和单个连字符。"}</p>
                 </div>
               </div>
               <div>

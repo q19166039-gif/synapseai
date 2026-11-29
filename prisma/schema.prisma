@@ -219,6 +219,7 @@ model CourseSection {
   course  Course   @relation(fields: [courseId], references: [id], onDelete: Restrict)
   lessons Lesson[]
 
+  @@unique([courseId, id])
   @@unique([courseId, sortOrder])
   @@index([courseId])
   @@map("course_sections")
@@ -243,7 +244,7 @@ model Lesson {
   publishedAt        DateTime?    @map("published_at") @db.Timestamptz(3)
 
   course  Course        @relation(fields: [courseId], references: [id], onDelete: Restrict)
-  section CourseSection @relation(fields: [sectionId], references: [id], onDelete: Restrict)
+  section CourseSection @relation(fields: [courseId, sectionId], references: [courseId, id], onDelete: Restrict)
 
   @@unique([courseId, slug])
   @@unique([sectionId, sortOrder])

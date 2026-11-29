@@ -77,6 +77,7 @@ export default async function AdminLessonPage({
           status: lesson.status,
           version: lesson.version,
           updatedAt: lesson.updatedAt.toISOString(),
+          publishedAt: lesson.publishedAt ? lesson.publishedAt.toISOString() : null,
           course: lesson.course,
           section: lesson.section,
         }}
