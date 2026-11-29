@@ -25,7 +25,7 @@ const items = [
   { label: "文章管理", href: "/admin/posts", icon: FileText, ready: true },
   { label: "分类管理", href: "/admin/categories", icon: FolderTree, ready: true },
   { label: "标签管理", href: "/admin/tags", icon: Tags, ready: true },
-  { label: "课程管理", href: null, icon: BookOpen, ready: false },
+  { label: "课程管理", href: "/admin/courses", icon: BookOpen, ready: true },
   { label: "媒体资源", href: null, icon: Library, ready: false },
   { label: "操作审计", href: "/admin/audit", icon: ScrollText, ready: true },
   { label: "系统设置", href: null, icon: Settings, ready: false },

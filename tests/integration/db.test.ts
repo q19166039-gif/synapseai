@@ -86,13 +86,24 @@ describe("迁移与连接", () => {
     expect(rows[0]?.one).toBe(1);
   });
 
-  it("七张业务表都存在", async () => {
+  it("十张业务表都存在", async () => {
     const rows = await prisma.$queryRaw<Array<{ table_name: string }>>`
       SELECT table_name FROM information_schema.tables
       WHERE table_schema = 'public' AND table_type = 'BASE TABLE'
     `;
     const names = rows.map((row) => row.table_name);
-    for (const table of ["users", "sessions", "posts", "categories", "tags", "post_tags", "audit_logs"]) {
+    for (const table of [
+      "users",
+      "sessions",
+      "posts",
+      "categories",
+      "tags",
+      "post_tags",
+      "audit_logs",
+      "courses",
+      "course_sections",
+      "lessons",
+    ]) {
       expect(names).toContain(table);
     }
   });

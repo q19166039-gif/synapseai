@@ -126,7 +126,8 @@ test("恶意 next 参数不会跳出站外，且只允许规范化 /admin 子路
     "/administrator/evil",
   ];
   for (const next of cases) {
-    await page.context().clearCookies();
+    // 只清除会话，保留 CSRF 双提交 Cookie；整套运行时全清会使登录页重建 Cookie 与隐藏字段偶发错位。
+    await page.context().clearCookies({ name: SESSION_COOKIE });
     await clearRateLimit(ADMIN_EMAIL);
     await page.goto(`/login?next=${encodeURIComponent(next)}`);
     await page.getByLabel("邮箱").fill(ADMIN_EMAIL);
