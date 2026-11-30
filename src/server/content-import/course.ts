@@ -1,5 +1,5 @@
 import { createHash } from "node:crypto";
-import { readFile } from "node:fs/promises";
+import { readFile, realpath } from "node:fs/promises";
 import path from "node:path";
 import { Prisma } from "@/generated/prisma/client";
 import { CourseStatus, ExerciseStatus } from "@/generated/prisma/enums";
@@ -85,17 +85,17 @@ export interface PreparedCourse {
     choices: number;
     links: number;
   };
-  manifestHash: string;
+  packageHash: string;
   contentFiles: string[];
 }
 
 export interface CourseImportSummary {
-  status: "would-import" | "imported" | "duplicate";
+  status: "would-import" | "imported" | "duplicate" | "content-changed";
   dryRun: boolean;
   courseId: string;
   courseSlug: string;
   counts: PreparedCourse["counts"];
-  manifestHash: string;
+  packageHash: string;
   message: string;
   contentFiles: string[];
 }
@@ -108,6 +108,201 @@ function answerDataFor(exercise: ImportExercise): Prisma.InputJsonValue | typeof
     return { kind: "fill", answers: exercise.fillAnswers };
   }
   return Prisma.DbNull;
+}
+
+function canonicalValue(value: unknown): unknown {
+  if (Array.isArray(value)) return value.map(canonicalValue);
+  if (value && typeof value === "object" && !(value instanceof Date)) {
+    return Object.fromEntries(
+      Object.keys(value as Record<string, unknown>)
+        .sort()
+        .map((key) => [key, canonicalValue((value as Record<string, unknown>)[key])]),
+    );
+  }
+  return value;
+}
+
+function canonicalJson(value: unknown): string {
+  return JSON.stringify(canonicalValue(value));
+}
+
+function normalizeContentPath(contentFile: string): string {
+  return path.posix.normalize(contentFile);
+}
+
+function normalizedManifestForHash(manifest: CourseImportManifest): unknown {
+  return {
+    ...manifest,
+    course: {
+      ...manifest.course,
+      sections: manifest.course.sections.map((section) => ({
+        ...section,
+        lessons: section.lessons.map((lesson) => ({
+          ...lesson,
+          contentFile: normalizeContentPath(lesson.contentFile),
+        })),
+      })),
+    },
+  };
+}
+
+/** 课程包指纹 = 规范化清单 + 全部 Markdown 正文，后者按相对路径排序后逐文件纳入。 */
+function hashCoursePackage(
+  manifest: CourseImportManifest,
+  contentFiles: Map<string, string>,
+): string {
+  const hash = createHash("sha256").update(canonicalJson(normalizedManifestForHash(manifest)));
+  for (const [file, content] of Array.from(contentFiles.entries()).sort(([a], [b]) => a.localeCompare(b))) {
+    hash.update("\0");
+    hash.update(file);
+    hash.update("\0");
+    hash.update(content);
+  }
+  return hash.digest("hex");
+}
+
+function preparedContentPayload(course: PreparedCourse): unknown {
+  return {
+    format: "synapseai-course/v1",
+    course: {
+      id: course.id,
+      slug: course.slug,
+      title: course.title,
+      summary: course.summary,
+      description: course.description,
+      difficulty: course.difficulty,
+      sortOrder: course.sortOrder,
+      sections: course.sections.map((section) => ({
+        id: section.id,
+        title: section.title,
+        summary: section.summary,
+        sortOrder: section.sortOrder,
+        lessons: section.lessons.map((lesson) => ({
+          id: lesson.id,
+          slug: lesson.slug,
+          title: lesson.title,
+          summary: lesson.summary,
+          content: lesson.content,
+          learningObjectives: lesson.learningObjectives,
+          estimatedMinutes: lesson.estimatedMinutes,
+          sortOrder: lesson.sortOrder,
+          exercises: lesson.exercises.map((exercise) => ({
+            id: exercise.id,
+            type: exercise.type,
+            prompt: exercise.prompt,
+            explanation: exercise.explanation,
+            answerData: exercise.answerData === Prisma.DbNull ? null : exercise.answerData,
+            sortOrder: exercise.sortOrder,
+            choices: exercise.choices.map((choice) => ({
+              id: choice.id,
+              content: choice.content,
+              isCorrect: choice.isCorrect,
+              sortOrder: choice.sortOrder,
+            })),
+          })),
+        })),
+      })),
+    },
+  };
+}
+
+async function databaseContentPayload(courseId: string): Promise<unknown> {
+  const course = await getPrisma().course.findUnique({
+    where: { id: courseId },
+    select: {
+      id: true,
+      slug: true,
+      title: true,
+      summary: true,
+      description: true,
+      difficulty: true,
+      sortOrder: true,
+      sections: {
+        orderBy: [{ sortOrder: "asc" }, { id: "asc" }],
+        select: {
+          id: true,
+          title: true,
+          summary: true,
+          sortOrder: true,
+          lessons: {
+            orderBy: [{ sortOrder: "asc" }, { id: "asc" }],
+            select: {
+              id: true,
+              slug: true,
+              title: true,
+              summary: true,
+              content: true,
+              learningObjectives: true,
+              estimatedMinutes: true,
+              sortOrder: true,
+              lessonExercises: {
+                orderBy: [{ sortOrder: "asc" }, { id: "asc" }],
+                select: {
+                  sortOrder: true,
+                  exercise: {
+                    select: {
+                      id: true,
+                      type: true,
+                      prompt: true,
+                      explanation: true,
+                      answerData: true,
+                      choices: {
+                        orderBy: [{ sortOrder: "asc" }, { id: "asc" }],
+                        select: { id: true, content: true, isCorrect: true, sortOrder: true },
+                      },
+                    },
+                  },
+                },
+              },
+            },
+          },
+        },
+      },
+    },
+  });
+  if (!course) throw new CourseImportError("INCONSISTENT", "课程标识已存在，但数据库结构不完整");
+  return {
+    format: "synapseai-course/v1",
+    course: {
+      id: course.id,
+      slug: course.slug,
+      title: course.title,
+      summary: course.summary ?? "",
+      description: course.description,
+      difficulty: course.difficulty,
+      sortOrder: course.sortOrder,
+      sections: course.sections.map((section) => ({
+        id: section.id,
+        title: section.title,
+        summary: section.summary ?? "",
+        sortOrder: section.sortOrder,
+        lessons: section.lessons.map((lesson) => ({
+          id: lesson.id,
+          slug: lesson.slug,
+          title: lesson.title,
+          summary: lesson.summary ?? "",
+          content: lesson.content,
+          learningObjectives: lesson.learningObjectives,
+          estimatedMinutes: lesson.estimatedMinutes,
+          sortOrder: lesson.sortOrder,
+          exercises: lesson.lessonExercises.map((link) => ({
+            id: link.exercise.id,
+            type: link.exercise.type,
+            prompt: link.exercise.prompt,
+            explanation: link.exercise.explanation,
+            answerData: link.exercise.answerData ?? null,
+            sortOrder: link.sortOrder,
+            choices: link.exercise.choices.map((choice) => ({
+              id: choice.id,
+              content: choice.content,
+              isCorrect: choice.isCorrect,
+              sortOrder: choice.sortOrder,
+            })),
+          })),
+        })),
+      })),
+    },
+  };
 }
 
 export async function loadCourseManifest(options: {
@@ -133,12 +328,24 @@ export async function loadCourseManifest(options: {
     );
   }
   const manifest: CourseImportManifest = parsed.data;
-  const manifestHash = createHash("sha256").update(JSON.stringify(manifest)).digest("hex");
   const contentFiles = Array.from(
-    new Set(manifest.course.sections.flatMap((section) => section.lessons.map((lesson) => lesson.contentFile))),
+    new Set(
+      manifest.course.sections.flatMap((section) =>
+        section.lessons.map((lesson) => normalizeContentPath(lesson.contentFile)),
+      ),
+    ),
   );
   const contentByFile = new Map<string, string>();
   const issues: string[] = [];
+
+  let contentRootReal: string;
+  try {
+    contentRootReal = await realpath(contentRoot);
+  } catch (error) {
+    throw new CourseImportError("INVALID_CONTENT", "无法解析课程内容根目录", [
+      error instanceof Error ? error.message : "unknown error",
+    ]);
+  }
 
   for (const contentFile of contentFiles) {
     const absolute = path.resolve(contentRoot, contentFile);
@@ -147,7 +354,12 @@ export async function loadCourseManifest(options: {
       continue;
     }
     try {
-      const content = await readFile(absolute, "utf8");
+      const absoluteReal = await realpath(absolute);
+      if (absoluteReal !== contentRootReal && !absoluteReal.startsWith(`${contentRootReal}${path.sep}`)) {
+        issues.push(`${contentFile}: 符号链接逃逸出内容根目录`);
+        continue;
+      }
+      const content = await readFile(absoluteReal, "utf8");
       if (!content.trim()) issues.push(`${contentFile}: Markdown 正文为空`);
       const sizeIssue = validateMarkdownBytes(content, contentFile);
       if (sizeIssue) issues.push(sizeIssue);
@@ -158,6 +370,7 @@ export async function loadCourseManifest(options: {
   }
   if (issues.length) throw new CourseImportError("INVALID_CONTENT", "课程正文校验失败", issues);
 
+  const packageHash = hashCoursePackage(manifest, contentByFile);
   const courseId = stableContentId("course", manifest.course.contentId);
   let sectionCount = 0;
   let lessonCount = 0;
@@ -199,7 +412,7 @@ export async function loadCourseManifest(options: {
         slug: lesson.slug,
         title: lesson.title,
         summary: lesson.summary,
-        content: contentByFile.get(lesson.contentFile) ?? "",
+        content: contentByFile.get(normalizeContentPath(lesson.contentFile)) ?? "",
         learningObjectives: lesson.learningObjectives,
         estimatedMinutes: lesson.estimatedMinutes,
         sortOrder: lessonIndex + 1,
@@ -231,7 +444,7 @@ export async function loadCourseManifest(options: {
       choices: choiceCount,
       links: linkCount,
     },
-    manifestHash,
+    packageHash,
     contentFiles,
   };
 }
@@ -251,28 +464,31 @@ async function verifyExistingStructure(course: PreparedCourse): Promise<void> {
       lesson.exercises.map((exercise) => stableContentId("link", `${lesson.id}:${exercise.id}`)),
     ),
   );
-  const [sections, lessons, exercises, choices, links] = await Promise.all([
-    db.courseSection.count({ where: { courseId: course.id, id: { in: sectionIds } } }),
-    db.lesson.count({ where: { courseId: course.id, id: { in: lessonIds } } }),
-    db.exercise.count({ where: { id: { in: exerciseIds } } }),
-    db.exerciseChoice.count({ where: { id: { in: choiceIds } } }),
-    db.lessonExercise.count({ where: { courseId: course.id, id: { in: linkIds } } }),
+  const [sectionRows, lessonRows, linkRows, choiceRows] = await Promise.all([
+    db.courseSection.findMany({ where: { courseId: course.id }, select: { id: true } }),
+    db.lesson.findMany({ where: { courseId: course.id }, select: { id: true } }),
+    db.lessonExercise.findMany({ where: { courseId: course.id }, select: { id: true, exerciseId: true } }),
+    db.exerciseChoice.findMany({ where: { exerciseId: { in: exerciseIds } }, select: { id: true } }),
   ]);
-  const actual = {
-    sections,
-    lessons,
-    exercises,
-    choices,
-    links,
+  const issues: string[] = [];
+  const compare = (label: string, expected: string[], actual: string[]) => {
+    const expectedSet = new Set(expected);
+    const actualSet = new Set(actual);
+    const missing = expected.filter((id) => !actualSet.has(id));
+    const extra = actual.filter((id) => !expectedSet.has(id));
+    if (missing.length) issues.push(`${label}: 缺少 ${missing.length} 个记录（${missing.slice(0, 3).join(", ")}）`);
+    if (extra.length) issues.push(`${label}: 多出 ${extra.length} 个记录（${extra.slice(0, 3).join(", ")}）`);
   };
-  const mismatches = Object.entries(course.counts).filter(
-    ([key, expected]) => actual[key as keyof typeof actual] !== expected,
-  );
-  if (mismatches.length) {
+  compare("分组", sectionIds, sectionRows.map((row) => row.id));
+  compare("章节", lessonIds, lessonRows.map((row) => row.id));
+  compare("章节关联", linkIds, linkRows.map((row) => row.id));
+  compare("关联习题", exerciseIds, linkRows.map((row) => row.exerciseId));
+  compare("习题选项", choiceIds, choiceRows.map((row) => row.id));
+  if (issues.length) {
     throw new CourseImportError(
       "INCONSISTENT",
-      "课程标识已存在，但数据库中的导入结构不完整",
-      mismatches.map(([key, expected]) => `${key}: 期望 ${expected}，实际 ${actual[key as keyof typeof actual]}`),
+      "课程标识已存在，但数据库中的导入结构不完整或与清单不一致",
+      issues,
     );
   }
 }
@@ -308,14 +524,18 @@ export async function importCourse(options: {
   }
   if (byId) {
     await verifyExistingStructure(prepared);
+    const databasePayload = await databaseContentPayload(prepared.id);
+    const identical = canonicalJson(databasePayload) === canonicalJson(preparedContentPayload(prepared));
     return {
-      status: "duplicate",
+      status: identical ? "duplicate" : "content-changed",
       dryRun,
       courseId: prepared.id,
       courseSlug: prepared.slug,
       counts: prepared.counts,
-      manifestHash: prepared.manifestHash,
-      message: "相同 contentId 的课程已完整导入，本次零写入。",
+      packageHash: prepared.packageHash,
+      message: identical
+        ? "相同教材包已完整存在，数据库内容与清单一致，本次零写入。"
+        : "课程标识已存在且结构完整，但数据库内容与清单不同（可能已被后台编辑）；本次零写入，未覆盖。",
       contentFiles: prepared.contentFiles,
     };
   }
@@ -326,7 +546,7 @@ export async function importCourse(options: {
       courseId: prepared.id,
       courseSlug: prepared.slug,
       counts: prepared.counts,
-      manifestHash: prepared.manifestHash,
+      packageHash: prepared.packageHash,
       message: "校验通过；正式执行将创建草稿课程。",
       contentFiles: prepared.contentFiles,
     };
@@ -434,7 +654,7 @@ export async function importCourse(options: {
     courseId: prepared.id,
     courseSlug: prepared.slug,
     counts: prepared.counts,
-    manifestHash: prepared.manifestHash,
+    packageHash: prepared.packageHash,
     message: "已创建草稿课程；未自动发布。",
     contentFiles: prepared.contentFiles,
   };

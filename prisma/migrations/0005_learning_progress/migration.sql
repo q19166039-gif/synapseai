@@ -88,6 +88,9 @@ CREATE INDEX "exercise_attempts_exercise_id_idx" ON "exercise_attempts"("exercis
 CREATE UNIQUE INDEX "exercise_attempts_user_id_idempotency_key_key" ON "exercise_attempts"("user_id", "idempotency_key");
 
 -- CreateIndex
+CREATE UNIQUE INDEX "exercise_attempts_user_id_course_id_lesson_id_exercise_id_i_key" ON "exercise_attempts"("user_id", "course_id", "lesson_id", "exercise_id", "id");
+
+-- CreateIndex
 CREATE INDEX "wrong_answers_user_id_status_last_wrong_at_idx" ON "wrong_answers"("user_id", "status", "last_wrong_at" DESC);
 
 -- CreateIndex
@@ -124,7 +127,9 @@ ALTER TABLE "wrong_answers" ADD CONSTRAINT "wrong_answers_course_id_lesson_id_fk
 ALTER TABLE "wrong_answers" ADD CONSTRAINT "wrong_answers_exercise_id_fkey" FOREIGN KEY ("exercise_id") REFERENCES "exercises"("id") ON DELETE RESTRICT ON UPDATE CASCADE;
 
 -- AddForeignKey
-ALTER TABLE "wrong_answers" ADD CONSTRAINT "wrong_answers_last_attempt_id_fkey" FOREIGN KEY ("last_attempt_id") REFERENCES "exercise_attempts"("id") ON DELETE SET NULL ON UPDATE CASCADE;
+-- lastAttempt 必须与错题聚合属于同一用户、课程、章节和习题。
+-- PostgreSQL 15+ 支持 SET NULL 列清单，只清空 last_attempt_id，保留其余归属列。
+ALTER TABLE "wrong_answers" ADD CONSTRAINT "wrong_answers_user_id_course_id_lesson_id_exercise_id_last_fkey" FOREIGN KEY ("user_id", "course_id", "lesson_id", "exercise_id", "last_attempt_id") REFERENCES "exercise_attempts"("user_id", "course_id", "lesson_id", "exercise_id", "id") ON DELETE SET NULL ("last_attempt_id") ON UPDATE CASCADE;
 
 
 -- 业务一致性约束（Prisma schema 无法表达的状态/计数约束）

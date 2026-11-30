@@ -1,3 +1,4 @@
+import { randomUUID } from "node:crypto";
 import { CourseStatus, LearningProgressStatus } from "@/generated/prisma/enums";
 import { getPrisma } from "@/server/db/client";
 import { getAttemptStats, listUserAttemptsForDashboard } from "./attempts";
@@ -93,32 +94,24 @@ export async function completeLesson(
   const lesson = await resolvePublishedLesson(courseSlug, lessonSlug);
   if (!lesson) return null;
   const now = new Date();
-  return getPrisma().$transaction(async (tx) => {
-    const existing = await tx.learningProgress.findUnique({
-      where: { userId_lessonId: { userId, lessonId: lesson.id } },
-      select: { completedAt: true },
-    });
-    const completedAt = existing?.completedAt ?? now;
-    const progress = await tx.learningProgress.upsert({
-      where: { userId_lessonId: { userId, lessonId: lesson.id } },
-      create: {
-        userId,
-        courseId: lesson.courseId,
-        lessonId: lesson.id,
-        status: LearningProgressStatus.COMPLETED,
-        startedAt: now,
-        lastViewedAt: now,
-        completedAt,
-      },
-      update: {
-        status: LearningProgressStatus.COMPLETED,
-        completedAt,
-        lastViewedAt: now,
-      },
-      select: { status: true, completedAt: true },
-    });
-    return { status: progress.status, completedAt: progress.completedAt ?? completedAt };
-  });
+  // completed_at 使用数据库原子 COALESCE：并发完成时只有第一次写入生效，
+  // 后续请求只更新 last_viewed_at，不会覆盖已经确定的首次完成时间。
+  const rows = await getPrisma().$queryRaw<Array<{ status: LearningProgressStatus; completedAt: Date }>>`
+    INSERT INTO learning_progress
+      (id, user_id, course_id, lesson_id, status, started_at, last_viewed_at, completed_at, created_at, updated_at)
+    VALUES
+      (${randomUUID()}::uuid, ${userId}::uuid, ${lesson.courseId}::uuid, ${lesson.id}::uuid,
+       'COMPLETED'::"LearningProgressStatus", ${now}, ${now}, ${now}, ${now}, ${now})
+    ON CONFLICT (user_id, lesson_id) DO UPDATE SET
+      status = 'COMPLETED'::"LearningProgressStatus",
+      last_viewed_at = EXCLUDED.last_viewed_at,
+      completed_at = COALESCE(learning_progress.completed_at, EXCLUDED.completed_at),
+      updated_at = EXCLUDED.updated_at
+    RETURNING status, completed_at AS "completedAt"
+  `;
+  const progress = rows[0];
+  if (!progress) throw new Error("完成章节写入失败");
+  return { status: progress.status, completedAt: progress.completedAt };
 }
 
 export async function getLessonProgressState(

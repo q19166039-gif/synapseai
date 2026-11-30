@@ -1,9 +1,10 @@
 # P2-05～P2-06 个人学习闭环与课程导入验收报告
 
-- 基线：`41c3ac4fd8234990eb6a2b39d97f7161d74c5a42`
+- 审查基线：`8dcaf108c5d532c71f6f1f900cf7d4541b7b2bff`
 - 分支：`feat/p2-05-06-learning-progress`
+- PR：[#20](https://github.com/q19166039-gif/synapseai/pull/20)
 - 日期：2026-11-30
-- 状态：功能开发完成，等待 ChatGPT 审查；未合并、未部署
+- 状态：L01～L04 定向收尾整改完成，等待 ChatGPT 快速复核；PR 保持 OPEN/MERGEABLE，未合并、未部署
 
 ## 1. 交付范围
 
@@ -31,9 +32,9 @@
 |---|---|---|
 | `learning_progress` | 章节学习状态 | 唯一 `(user_id, lesson_id)`；仅 `IN_PROGRESS/COMPLETED`；`COMPLETED` 必须有 `completed_at` |
 | `exercise_attempts` | 不可变答题记录 | 唯一 `(user_id, idempotency_key)`；仅追加；版本必须为正 |
-| `wrong_answers` | 错题聚合与订正状态 | 唯一 `(user_id, course_id, lesson_id, exercise_id)`；错误次数必须为正；已订正必须有 `corrected_at` |
+| `wrong_answers` | 错题聚合与订正状态 | 唯一 `(user_id, course_id, lesson_id, exercise_id)`；错误次数必须为正；已订正必须有 `corrected_at`；`last_attempt` 必须是同一用户、课程、章节、习题的答题记录 |
 
-答题记录同时保存：
+答题记录增加复合唯一键 `(user_id, course_id, lesson_id, exercise_id, id)`，供 `wrong_answers.last_attempt` 做复合归属校验。答题记录同时保存：
 
 - 用户、课程、章节、习题 ID
 - `exercise_version`
@@ -48,8 +49,9 @@
 0005 已在临时 PostgreSQL 上执行：
 
 - `0001`～`0005` 全部成功应用；
-- `prisma migrate diff --from-config-datasource --to-schema` 返回 `No difference detected`；
-- 旧功能集成测试在同一迁移库上通过，证明旧应用读写路径仍兼容。
+- `prisma migrate diff --from-config-datasource --to-schema` 返回 `-- This is an empty migration.`；
+- 复合 FK 使用 PostgreSQL `ON DELETE SET NULL ("last_attempt_id")`，只清空最后答题引用，不把用户/课程/章节/习题归属列置空；
+- 基线应用 `8dcaf10` 在新 schema 上通过学习闭环 E2E 4/4，证明旧应用路径仍兼容。
 
 ## 3. 学习与答题行为
 
@@ -123,6 +125,14 @@ corepack pnpm course:import --manifest path/to/course.json --apply
 
 默认 dry-run；只有 `--apply` 写库。导入默认创建 `DRAFT` 课程、章节与习题，不自动发布。
 
+课程包指纹 `packageHash` 覆盖规范化清单（含内容 ID 派生字段与规范化 `contentFile`）及全部 Markdown 正文；正文按相对路径排序后纳入 SHA-256。重复导入状态：
+
+- `duplicate`：结构 ID 与数据库内容完全一致，零写入。
+- `content-changed`：结构一致但正文/答案等数据库内容不同，零写入、不覆盖。
+- `INCONSISTENT`：分组、章节、关联、习题或选项 ID 集合有缺失/多出，拒绝导入。
+
+正文路径除拒绝 `..`、绝对路径和反斜杠外，还会比较内容根目录与文件的 `realpath`，符号链接逃逸直接报 `INVALID_CONTENT`。
+
 隔离样例：`tests/fixtures/course-import/sample-v1/course.json`
 
 - 2 分组、3 章节、4 习题、6 选项、4 关联
@@ -135,13 +145,14 @@ corepack pnpm course:import --manifest path/to/course.json --apply
 |---|---|---|
 | `typecheck` | 通过 | `tsc --noEmit` |
 | `lint` | 通过 | `eslint .` |
-| 单元测试 | **138/138** | 新增导入器、登录跳转用例 |
-| 真实 PostgreSQL 集成测试 | **112/112** | 含学习闭环 12 项、导入器 4 项 |
+| 单元测试 | **140/140** | 新增包指纹正文变化、符号链接逃逸 |
+| 真实 PostgreSQL 集成测试 | **120/120** | 含 L01 并发 3 项、L02 并发 1 项、L03 3 项、L04 复合归属 1 项 |
 | `build` | 通过 | production build |
 | Playwright 全量 E2E | **68/68** | Chromium + 真实 PostgreSQL |
-| 0005 迁移 | 通过 | 向前应用并确认 schema 无差异 |
-| 数据库权限断言 | 通过 | 三张新表边界与既有表权限 |
-| 导入 CLI dry-run | 通过 | 样例统计与零写入 |
+| 基线应用兼容 | 通过 | `8dcaf10` 学习闭环 E2E 4/4 |
+| 0005 迁移/schema | 通过 | 全新库应用 0001～0005，migrate diff 为空迁移 |
+| 数据库角色门禁 | 通过 | migrator 迁移、app CRUD、越权拒绝 16/16 |
+| 导入 CLI dry-run | 通过 | 样例统计、`packageHash` 与零写入 |
 
 新增集成覆盖：
 
@@ -157,6 +168,10 @@ corepack pnpm course:import --manifest path/to/course.json --apply
 - 阅读/完成状态与课程进度重算
 - 个人中心首次/重复正确率
 - 导入 dry-run、重复导入、slug 冲突、失败回滚
+- 导入正文变化、题目答案变化、结构增删、符号链接逃逸
+- 同一错题聚合不同幂等键并发、正确/错误并发
+- 并发完成章节首次 `completedAt` 不变
+- 错题 `lastAttempt` 跨用户/跨章节/跨习题被复合外键拒绝
 
 ## 7. 学习流程截图
 
@@ -175,12 +190,47 @@ corepack pnpm course:import --manifest path/to/course.json --apply
 - 测试样例禁止导入生产。
 - 不修改 Cloudflare、Tunnel、Caddy、sing-box 或宿主机网络。
 
-## 9. 交付状态
+## 9. L01～L04 收尾整改证据
+
+### L01 错题聚合并发一致性
+
+- `src/server/learning/attempts.ts` 在同一数据库事务内，对 `${userId}:${courseId}:${lessonId}:${exerciseId}` 取 `pg_advisory_xact_lock(hashtextextended(..., 0))`，不同幂等键的同一错题请求串行执行。
+- 时间戳在取得串行锁后生成，`lastAttemptAt` 与处理顺序一致。
+- 答题记录、错误次数、`lastAttemptId`、`PENDING/CORRECTED` 在同一事务内原子更新。
+- 错误提交 upsert 增加 `wrongCount`；正确提交只把已有错题标记 `CORRECTED`，保留最后一次错误快照。
+- 幂等重放在进入事务前返回，不重复累计错误次数；未引入 Redis 或新基础设施。
+- 真实 PostgreSQL 覆盖：相同幂等键错误并发、不同幂等键错误并发、正确/错误并发。
+
+### L02 首次完成时间
+
+- `completeLesson` 改为单条 `INSERT ... ON CONFLICT (user_id, lesson_id) DO UPDATE SET completed_at = COALESCE(learning_progress.completed_at, EXCLUDED.completed_at)`。
+- 并发完成只保留第一次 `completedAt`，后续请求仅更新 `lastViewedAt`。
+- 真实 PostgreSQL 6 路并发完成章节回归：所有返回同一 `completedAt`，延迟后再次完成仍不覆盖。
+
+### L03 课程导入内容校验
+
+- 包指纹 `packageHash` 覆盖规范化清单与全部 Markdown 正文；正文按路径排序后纳入 SHA-256。
+- 状态明确区分 `duplicate`、`content-changed`、`INCONSISTENT`；所有已存在课程路径零写入，不覆盖后台编辑。
+- 结构校验比较 ID 集合，而不是只比较数量。
+- 正文 `realpath` 校验拒绝符号链接逃逸内容根目录。
+- 覆盖：相同教材包重复导入零写入、正文变化识别、题目答案变化识别、结构增删识别、slug 冲突拒绝、失败回滚、符号链接拒绝。
+- 未开发课程同步或自动更新系统。
+
+### L04 错题历史归属约束
+
+- `exercise_attempts` 增加复合唯一键 `(user_id, course_id, lesson_id, exercise_id, id)`。
+- `wrong_answers.last_attempt` 改为同字段复合外键，指向同一用户、课程、章节、习题的答题记录。
+- 0005 使用 `ON DELETE SET NULL ("last_attempt_id")`，历史快照不可变，现有最小权限不变。
+- 真实 PostgreSQL 验证跨用户、跨章节、跨习题关联均被 `P2003` 拒绝。
+- 0001～0004 未修改；因 0005 尚未生产应用，本轮仅修订 0005 与 Prisma schema。
+
+## 10. 最终门禁与交付状态
 
 - 功能分支：`feat/p2-05-06-learning-progress`
 - 功能 PR：https://github.com/q19166039-gif/synapseai/pull/20
-- 已验证代码 HEAD（CI 全绿）：`d9d22d9bc5e88dc5554c6e7bb20aa03d6e14b62e`
-- 后续文档提交不改变产品代码；最终 HEAD 的 CI 结果以 PR 最新运行为准
-- GitHub CI：https://github.com/q19166039-gif/synapseai/actions/runs/46302246899 全部通过
+- 审查基线：`8dcaf108c5d532c71f6f1f900cf7d4541b7b2bff`
+- 本轮只提交一轮整改；最终 HEAD、完整 CI 运行与四项证据以 PR #20 最新提交和 Actions 页面为准
+- 0005 在全新 PostgreSQL 库应用成功，`prisma migrate diff` 输出空迁移
+- `roles.sql` 已通过新建库 → migrator 迁移 → 幂等补授权 → app 真实 CRUD/越权门禁；`rolesSqlSha256=d0c9cfee1e3ccbfed7d3a71f749769c70d98dcb7e9c2cef13cf327dd508cf7aa`
 - E2E 首次 CI 失败原因：测试夹具用应用账户删除学习表，被 `roles.sql` 正确拒绝；已改为测试夹具用独立管理员连接清理，应用运行时仍保持最小权限
-- 未合并、未部署、未启动下一批
+- PR 保持 OPEN/MERGEABLE；未合并、未部署、未启动 P2-07

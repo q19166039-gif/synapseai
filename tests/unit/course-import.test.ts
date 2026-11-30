@@ -1,5 +1,5 @@
 import { createHash } from "node:crypto";
-import { mkdtemp, rm, writeFile } from "node:fs/promises";
+import { cp, mkdtemp, readFile, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { describe, expect, it } from "vitest";
 import path from "node:path";
@@ -95,6 +95,61 @@ describe("课程导入稳定标识与清单校验", () => {
       },
     });
     expect(result.success).toBe(false);
+  });
+
+  it("课程包指纹包含 Markdown 正文，正文变化会改变指纹", async () => {
+    const dir = await mkdtemp(path.join(tmpdir(), "course-import-hash-"));
+    try {
+      await cp(path.dirname(MANIFEST), dir, { recursive: true });
+      const before = await loadCourseManifest({ manifestPath: path.join(dir, "course.json") });
+      const bodyFile = path.join(dir, "lessons", "01-reading.md");
+      await writeFile(bodyFile, `${await readFile(bodyFile, "utf8")}\n\n指纹变化段落。`);
+      const after = await loadCourseManifest({ manifestPath: path.join(dir, "course.json") });
+      expect(after.packageHash).not.toBe(before.packageHash);
+      expect(before.packageHash).toHaveLength(64);
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("拒绝通过符号链接逃逸内容根目录", async () => {
+    const root = await mkdtemp(path.join(tmpdir(), "course-import-link-"));
+    const outside = await mkdtemp(path.join(tmpdir(), "course-import-outside-"));
+    try {
+      await writeFile(path.join(outside, "secret.md"), "# 不应读取");
+      await writeFile(path.join(root, "course.json"), JSON.stringify({
+        format: "synapseai-course/v1",
+        course: {
+          contentId: "c:link",
+          slug: "symlink-escape",
+          title: "符号链接",
+          sections: [{
+            contentId: "s:link",
+            title: "组",
+            lessons: [{
+              contentId: "l:link",
+              slug: "lesson",
+              title: "章",
+              learningObjectives: "- 目标",
+              estimatedMinutes: 5,
+              contentFile: "escape.md",
+            }],
+          }],
+        },
+      }));
+      await symlink(path.join(outside, "secret.md"), path.join(root, "escape.md"));
+      let error: unknown;
+      try {
+        await loadCourseManifest({ manifestPath: path.join(root, "course.json") });
+      } catch (caught) {
+        error = caught;
+      }
+      expect(error).toMatchObject({ code: "INVALID_CONTENT" });
+      expect((error as { issues: string[] }).issues.join(" ")).toContain("符号链接逃逸");
+    } finally {
+      await rm(root, { recursive: true, force: true });
+      await rm(outside, { recursive: true, force: true });
+    }
   });
 
   it("正文缺失时抛出 INVALID_CONTENT，而不是静默导入空正文", async () => {

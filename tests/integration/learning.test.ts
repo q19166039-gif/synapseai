@@ -4,7 +4,7 @@
  */
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { randomUUID } from "node:crypto";
-import { mkdtemp, rm, writeFile } from "node:fs/promises";
+import { cp, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 
@@ -327,6 +327,84 @@ describe("匿名与登录答题隔离", () => {
     expect(await prisma.exerciseAttempt.count({ where: { userId: learner } })).toBe(1);
   });
 
+  it("并发相同幂等键的错误提交只产生一条记录并只累计一次错误", async () => {
+    const learner = await newLearner("learner-idem-wrong");
+    const key = randomUUID();
+    const input = {
+      exerciseId: singleId,
+      courseSlug,
+      lessonSlug,
+      expectedVersion: singleVersion,
+      idempotencyKey: key,
+      choiceId: singleWrongChoice,
+    };
+    const results = await Promise.all([
+      submitAuthenticatedAttempt(learner, input),
+      submitAuthenticatedAttempt(learner, input),
+      submitAuthenticatedAttempt(learner, input),
+    ]);
+    expect(new Set(results.map((result) => result.attemptId)).size).toBe(1);
+    expect(await prisma.exerciseAttempt.count({ where: { userId: learner } })).toBe(1);
+    const wrong = await prisma.wrongAnswer.findFirstOrThrow({ where: { userId: learner, exerciseId: singleId } });
+    expect(wrong.wrongCount).toBe(1);
+    expect(wrong.lastAttemptId).toBe(results[0]!.attemptId);
+  });
+
+  it("两个不同幂等键的错误提交串行累计，lastAttempt 指向最后一次错误", async () => {
+    const learner = await newLearner("learner-concurrent-wrong");
+    const base = {
+      exerciseId: singleId,
+      courseSlug,
+      lessonSlug,
+      expectedVersion: singleVersion,
+      choiceId: singleWrongChoice,
+    };
+    const results = await Promise.all([
+      submitAuthenticatedAttempt(learner, { ...base, idempotencyKey: randomUUID() }),
+      submitAuthenticatedAttempt(learner, { ...base, idempotencyKey: randomUUID() }),
+    ]);
+    const attempts = await prisma.exerciseAttempt.findMany({
+      where: { userId: learner },
+      orderBy: [{ submittedAt: "desc" }, { id: "desc" }],
+      select: { id: true, submittedAt: true, correct: true },
+    });
+    expect(attempts).toHaveLength(2);
+    const wrong = await prisma.wrongAnswer.findFirstOrThrow({ where: { userId: learner, exerciseId: singleId } });
+    expect(wrong.status).toBe("PENDING");
+    expect(wrong.wrongCount).toBe(2);
+    expect(results.map((result) => result.attemptId)).toContain(wrong.lastAttemptId);
+    expect(wrong.lastAttemptAt.getTime()).toBe(attempts[0]!.submittedAt.getTime());
+  });
+
+  it("正确与错误答案并发提交后，错题状态与最新答题结果一致", async () => {
+    const learner = await newLearner("learner-concurrent-mixed");
+    const base = {
+      exerciseId: singleId,
+      courseSlug,
+      lessonSlug,
+      expectedVersion: singleVersion,
+    };
+    const [wrong, correct] = await Promise.all([
+      submitAuthenticatedAttempt(learner, { ...base, idempotencyKey: randomUUID(), choiceId: singleWrongChoice }),
+      submitAuthenticatedAttempt(learner, { ...base, idempotencyKey: randomUUID(), choiceId: singleRightChoice }),
+    ]);
+    const attempts = await prisma.exerciseAttempt.findMany({
+      where: { userId: learner },
+      orderBy: [{ submittedAt: "desc" }, { id: "desc" }],
+      select: { id: true, submittedAt: true, correct: true },
+    });
+    const wrongRow = await prisma.wrongAnswer.findFirstOrThrow({ where: { userId: learner, exerciseId: singleId } });
+    expect(wrongRow.wrongCount).toBe(1);
+    expect(wrongRow.lastAttemptId).toBe(wrong.attemptId);
+    expect(wrongRow.lastAttemptAt.getTime()).toBe(attempts[0]!.submittedAt.getTime());
+    // 两条记录时间相同时，数据库串行顺序无法仅凭时间排序；至少要求状态与已存结果自洽。
+    if (attempts[0]!.submittedAt.getTime() > attempts[1]!.submittedAt.getTime()) {
+      expect(wrongRow.status).toBe(attempts[0]!.correct ? "CORRECTED" : "PENDING");
+    }
+    expect(correct.correct).toBe(true);
+    if (wrongRow.status === "CORRECTED") expect(wrongRow.correctedAt).not.toBeNull();
+  });
+
   it("跨用户学习数据隔离", async () => {
     const a = await newLearner("cross-a");
     const b = await newLearner("cross-b");
@@ -462,6 +540,25 @@ describe("学习进度", () => {
     expect(again?.completedAt?.getTime()).toBe(completedAt?.getTime());
   });
 
+  it("并发完成章节只保留第一次 completedAt", async () => {
+    const learner = await newLearner("learner-concurrent-complete");
+    const results = await Promise.all(
+      Array.from({ length: 6 }, () => completeLesson(learner, courseSlug, lessonSlug)),
+    );
+    expect(results.every((result) => result?.status === "COMPLETED")).toBe(true);
+    const times = new Set(results.map((result) => result?.completedAt.getTime()));
+    expect(times.size).toBe(1);
+    const stored = await prisma.learningProgress.findUniqueOrThrow({
+      where: { userId_lessonId: { userId: learner, lessonId } },
+      select: { completedAt: true },
+    });
+    expect(stored.completedAt?.getTime()).toBe(Array.from(times)[0]);
+
+    await new Promise((resolve) => setTimeout(resolve, 25));
+    const later = await completeLesson(learner, courseSlug, lessonSlug);
+    expect(later?.completedAt.getTime()).toBe(Array.from(times)[0]);
+  });
+
   it("新增已发布章节后完成比例重算，历史完成记录保留", async () => {
     const learner = await newLearner("learner-course-progress");
     await completeLesson(learner, courseSlug, lessonSlug);
@@ -526,6 +623,102 @@ describe("学习进度", () => {
   });
 });
 
+describe("错题历史归属约束", () => {
+  it("数据库拒绝跨用户、跨章节、跨习题的 lastAttempt 关联", async () => {
+    const a = await newLearner("ownership-a");
+    const b = await newLearner("ownership-b");
+    const c = await newLearner("ownership-c");
+    const d = await newLearner("ownership-d");
+    const attempt = await submitAuthenticatedAttempt(a, {
+      exerciseId: singleId,
+      courseSlug,
+      lessonSlug,
+      expectedVersion: singleVersion,
+      idempotencyKey: randomUUID(),
+      choiceId: singleWrongChoice,
+    });
+    const versioned = await prisma.exercise.findUniqueOrThrow({
+      where: { id: versionExerciseId },
+      select: { version: true, choices: { where: { isCorrect: true }, select: { id: true } } },
+    });
+    const crossExercise = await submitAuthenticatedAttempt(c, {
+      exerciseId: versionExerciseId,
+      courseSlug,
+      lessonSlug,
+      expectedVersion: versioned.version,
+      idempotencyKey: randomUUID(),
+      choiceId: versioned.choices[0]!.id,
+    });
+    const singleCorrect = await submitAuthenticatedAttempt(d, {
+      exerciseId: singleId,
+      courseSlug,
+      lessonSlug,
+      expectedVersion: singleVersion,
+      idempotencyKey: randomUUID(),
+      choiceId: singleRightChoice,
+    });
+    const now = new Date();
+    const base = {
+      courseId,
+      wrongCount: 1,
+      status: "PENDING" as const,
+      firstWrongAt: now,
+      lastWrongAt: now,
+      lastAttemptAt: now,
+    };
+
+    // 跨用户：b 的错题聚合不能引用 a 的答题记录。
+    await expect(
+      prisma.wrongAnswer.create({
+        data: { ...base, userId: b, lessonId, exerciseId: singleId, lastAttemptId: attempt.attemptId },
+      }),
+    ).rejects.toMatchObject({ code: "P2003" });
+
+    // 跨习题：c 在另一道单选题上的答题记录不能作为本题错题的 lastAttempt。
+    await expect(
+      prisma.wrongAnswer.create({
+        data: { ...base, userId: c, lessonId, exerciseId: singleId, lastAttemptId: crossExercise.attemptId },
+      }),
+    ).rejects.toMatchObject({ code: "P2003" });
+
+    const otherLesson = await createLesson(
+      {
+        courseId,
+        sectionId,
+        title: "归属校验章节",
+        slug: `ownership-${suffix}`,
+        summary: "",
+        estimatedMinutes: 5,
+      },
+      actor,
+    );
+    await saveLesson(
+      {
+        id: otherLesson.id,
+        courseId,
+        sectionId,
+        expectedVersion: otherLesson.version,
+        title: otherLesson.title,
+        slug: otherLesson.slug,
+        summary: "",
+        content: "# 归属校验",
+        learningObjectives: "- 目标",
+        estimatedMinutes: 5,
+        operation: "publish",
+        csrfToken: dummyCsrf,
+      },
+      actor,
+    );
+
+    // 跨章节：d 在章节 1 的答题记录不能作为章节 2 错题的 lastAttempt。
+    await expect(
+      prisma.wrongAnswer.create({
+        data: { ...base, userId: d, lessonId: otherLesson.id, exerciseId: singleId, lastAttemptId: singleCorrect.attemptId },
+      }),
+    ).rejects.toMatchObject({ code: "P2003" });
+  });
+});
+
 describe("课程导入器", () => {
   const sampleManifest = path.resolve("tests/fixtures/course-import/sample-v1/course.json");
   let tempDir = "";
@@ -581,6 +774,80 @@ describe("课程导入器", () => {
     const duplicate = await importCourse({ manifestPath: sampleManifest, dryRun: false });
     expect(duplicate.status).toBe("duplicate");
     expect(await prisma.lesson.count({ where: { courseId: prepared.id } })).toBe(countBefore);
+  });
+
+  async function copySamplePackage(label: string) {
+    const dir = path.join(tempDir, label);
+    await cp(path.dirname(sampleManifest), dir, { recursive: true });
+    return { dir, manifest: path.join(dir, "course.json") };
+  }
+
+  it("Markdown 正文变化会被识别为 content-changed，且不覆盖数据库", async () => {
+    const copied = await copySamplePackage("body-change");
+    const bodyFile = path.join(copied.dir, "lessons", "02-choice.md");
+    const before = await loadCourseManifest({ manifestPath: sampleManifest });
+    const originalContent = await prisma.lesson.findUniqueOrThrow({
+      where: { id: before.sections[1]!.lessons[0]!.id },
+      select: { content: true },
+    });
+    await writeFile(bodyFile, `${await readFile(bodyFile, "utf8")}\n\n后台不可见的新增段落。`);
+
+    const changed = await importCourse({ manifestPath: copied.manifest, dryRun: false });
+    expect(changed.status).toBe("content-changed");
+    expect(changed.packageHash).not.toBe(before.packageHash);
+    const stored = await prisma.lesson.findUniqueOrThrow({
+      where: { id: before.sections[1]!.lessons[0]!.id },
+      select: { content: true },
+    });
+    expect(stored.content).toBe(originalContent.content);
+    expect(await prisma.course.count({ where: { slug: "sample-learning-loop" } })).toBe(1);
+  });
+
+  it("题目答案变化会被识别为 content-changed，且不覆盖数据库", async () => {
+    const copied = await copySamplePackage("answer-change");
+    const manifest = JSON.parse(await readFile(copied.manifest, "utf8"));
+    const exercise = manifest.course.sections
+      .flatMap((section: { lessons: Array<{ exercises: Array<{ type: string; choices: Array<{ isCorrect: boolean }> }> }> }) => section.lessons)
+      .flatMap((lesson: { exercises: Array<{ type: string; choices: Array<{ isCorrect: boolean }> }> }) => lesson.exercises)
+      .find((item: { type: string; choices: Array<{ isCorrect: boolean }> }) => item.type === "SINGLE_CHOICE");
+    expect(exercise).toBeTruthy();
+    exercise.choices[0].isCorrect = true;
+    exercise.choices[1].isCorrect = false;
+    await writeFile(copied.manifest, JSON.stringify(manifest));
+
+    const prepared = await loadCourseManifest({ manifestPath: copied.manifest });
+    const storedExercise = prepared.sections
+      .flatMap((section) => section.lessons)
+      .flatMap((lesson) => lesson.exercises)
+      .find((item) => item.type === "SINGLE_CHOICE")!;
+    const original = await prisma.exercise.findUniqueOrThrow({
+      where: { id: storedExercise.id },
+      select: { answerData: true },
+    });
+    const changed = await importCourse({ manifestPath: copied.manifest, dryRun: false });
+    expect(changed.status).toBe("content-changed");
+    expect(await prisma.exercise.findUniqueOrThrow({ where: { id: storedExercise.id }, select: { answerData: true } }))
+      .toEqual({ answerData: original.answerData });
+  });
+
+  it("数据库结构被增删时报告 INCONSISTENT，而不是内容变化", async () => {
+    const prepared = await loadCourseManifest({ manifestPath: sampleManifest });
+    const link = await prisma.lessonExercise.findFirstOrThrow({ where: { courseId: prepared.id } });
+    await prisma.lessonExercise.delete({ where: { id: link.id } });
+    try {
+      await expect(importCourse({ manifestPath: sampleManifest, dryRun: false }))
+        .rejects.toMatchObject({ code: "INCONSISTENT" });
+    } finally {
+      await prisma.lessonExercise.create({
+        data: {
+          id: link.id,
+          courseId: link.courseId,
+          lessonId: link.lessonId,
+          exerciseId: link.exerciseId,
+          sortOrder: link.sortOrder,
+        },
+      });
+    }
   });
 
   it("相同 slug 被其他 contentId 占用时拒绝且不覆盖", async () => {

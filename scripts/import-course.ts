@@ -1,11 +1,12 @@
 /**
  * 课程导入 CLI（P2-05～P2-06）
  *
- *   corepack pnpm course:import -- --manifest tests/fixtures/course-import/sample-v1/course.json
- *   corepack pnpm course:import -- --manifest <path> --apply
+ *   corepack pnpm course:import --manifest tests/fixtures/course-import/sample-v1/course.json
+ *   corepack pnpm course:import --manifest <path> --apply
  *
  * 默认 dry-run，零写入；只有显式 --apply 才会在数据库中创建草稿课程。
- * 相同 contentId 重复执行会返回 duplicate，不会重复创建。
+ * 相同 contentId 重复执行会返回 duplicate；结构一致但内容被改过时返回 content-changed，
+ * 两种情况都零写入，绝不覆盖已存在课程。
  * 本工具不会自动发布课程，也不会导入生产教材样本。
  */
 import "dotenv/config";
@@ -60,7 +61,8 @@ async function main() {
     dryRun: !args.apply,
   });
   console.log(JSON.stringify(result, null, 2));
-  if (result.status === "duplicate") console.log("重复导入检测：已存在完整课程，本次未写入。");
+  if (result.status === "duplicate") console.log("重复导入检测：已存在完整教材包，本次未写入。");
+  if (result.status === "content-changed") console.log("内容变化检测：数据库内容与清单不同，本次未覆盖。");
   if (result.status === "would-import") console.log("dry-run 校验通过；如需创建草稿课程，请显式添加 --apply。");
 }
 

@@ -141,6 +141,12 @@ export async function submitAuthenticatedAttempt(
       const lessonRow = lesson[0];
       if (!lessonRow) throw new AttemptError("NOT_FOUND", "章节不存在或不可公开访问");
 
+      // 同一用户/课程/章节/习题的错题聚合必须串行，避免不同幂等键的并发提交
+      // 把 lastAttemptId、wrongCount 或 PENDING/CORRECTED 覆盖成过期状态。
+      // hashtextextended 只用于生成稳定的 64 位锁键；碰撞只会多串行化，不影响正确性。
+      const lockKey = `${userId}:${lessonRow.courseId}:${lessonRow.id}:${input.exerciseId}`;
+      await tx.$queryRaw`SELECT pg_advisory_xact_lock(hashtextextended(${lockKey}, 0))::text AS locked`;
+
       // 习题更新事务先锁习题行再改题干/选项；这里的共享锁保证快照与判题一致。
       const locked = await tx.$queryRaw<Array<{ id: string }>>`
         SELECT id FROM exercises WHERE id = ${input.exerciseId}::uuid FOR SHARE
@@ -177,6 +183,7 @@ export async function submitAuthenticatedAttempt(
 
       const judgeable: JudgeableExercise = exercise;
       const evaluation = evaluateExerciseAnswer(judgeable, input);
+      // 在串行锁之后取时间，使同一错题键上的 lastAttemptAt 顺序与实际处理顺序一致。
       const now = new Date();
       const requestHash = attemptRequestHash(input);
       const created = await tx.exerciseAttempt.create({

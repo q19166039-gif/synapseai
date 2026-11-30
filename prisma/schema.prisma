@@ -397,6 +397,7 @@ model ExerciseAttempt {
   wrongAnswerLinks WrongAnswer[] @relation("WrongAnswerLastAttempt")
 
   @@unique([userId, idempotencyKey])
+  @@unique([userId, courseId, lessonId, exerciseId, id])
   @@index([userId, submittedAt(sort: Desc)])
   @@index([userId, courseId, lessonId, submittedAt(sort: Desc)])
   @@index([exerciseId])
@@ -423,7 +424,7 @@ model WrongAnswer {
   user        User             @relation(fields: [userId], references: [id], onDelete: Cascade)
   lesson      Lesson           @relation(fields: [courseId, lessonId], references: [courseId, id], onDelete: Restrict)
   exercise    Exercise         @relation(fields: [exerciseId], references: [id], onDelete: Restrict)
-  lastAttempt ExerciseAttempt? @relation("WrongAnswerLastAttempt", fields: [lastAttemptId], references: [id], onDelete: SetNull)
+  lastAttempt ExerciseAttempt? @relation("WrongAnswerLastAttempt", fields: [userId, courseId, lessonId, exerciseId, lastAttemptId], references: [userId, courseId, lessonId, exerciseId, id], onDelete: SetNull)
 
   @@unique([userId, courseId, lessonId, exerciseId])
   @@index([userId, status, lastWrongAt(sort: Desc)])
