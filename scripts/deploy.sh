@@ -132,6 +132,25 @@ else
   log "CI 运行（无清单回退校验）: $CI_URL"
 fi
 
+# --- 2b. 角色脚本漂移门禁（0005）---
+# 生产目标版本的 roles.sql 必须与本机部署副本逐字节一致；同时静态确认脚本已包含
+# 0005 三张表的专用授权，避免旧副本在迁移后漏授新表。
+ROLES_SQL="scripts/postgres/roles.sql"
+[ -r "$ROLES_SQL" ] || die "缺少 $ROLES_SQL"
+for table in learning_progress exercise_attempts wrong_answers; do
+  grep -q "'$table'" "$ROLES_SQL" || die "部署副本 $ROLES_SQL 未包含 0005 表 $table 的授权"
+done
+ROLES_SQL_SHA256="$(sha256sum "$ROLES_SQL" | awk '{print $1}')"
+log "部署副本 roles.sql sha256=$ROLES_SQL_SHA256"
+if [ -n "$MANIFEST" ]; then
+  MANIFEST_ROLES_SHA="$(MANIFEST_JSON="$(cat "$MANIFEST")" python3 -c 'import json,os;print(json.loads(os.environ["MANIFEST_JSON"]).get("rolesSqlSha256",""))')"
+  if [ "$DEPLOY_ENV" = "production" ] && [ "$DEPLOY_TEST_MODE" != "1" ]; then
+    [ -n "$MANIFEST_ROLES_SHA" ] || die "生产发布清单缺少 rolesSqlSha256，拒绝部署"
+    [ "$MANIFEST_ROLES_SHA" = "$ROLES_SQL_SHA256" ] || die "roles.sql 配置漂移：清单=$MANIFEST_ROLES_SHA 部署副本=$ROLES_SQL_SHA256"
+    log "roles.sql 与目标版本清单一致"
+  fi
+fi
+
 # --- 3. 整个事务内固定镜像变量（R10/R12/R19）---
 # 目标镜像只通过当前进程环境变量传递给 compose，**验收前不写 images.env**：
 # 一旦写入，宿主机重启或后续手工 `compose up` 就会把未验收的镜像当成正式版本。
@@ -209,6 +228,8 @@ fi
 
 # 迁移后补逐表授权（roles.sql 幂等，建表后再次执行才生效）
 ./scripts/db-bootstrap-roles.sh
+FAIL_STAGE="db-privileges"
+./scripts/assert-db-roles.sh
 MIGRATION_STATE="applied"
 
 # --- 7. 启动应用 ---

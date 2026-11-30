@@ -6,6 +6,7 @@
  */
 import { PrismaPg } from "@prisma/adapter-pg";
 import { PrismaClient, Prisma } from "../src/generated/prisma/client";
+import { hashPassword } from "../src/server/auth/password";
 
 const connectionString = process.env.DATABASE_URL;
 if (!connectionString) {
@@ -23,6 +24,8 @@ const prisma = new PrismaClient({
   adapter: new PrismaPg({ connectionString, options: "-c timezone=UTC", max: 2 }),
 });
 const AUTHOR_EMAIL = "author@e2e.local";
+const LEARNER_EMAIL = "learner@e2e.local";
+const LEARNER_PASSWORD = "Learner-Test-2026x";
 const PUBLISHED_AT = new Date("2026-11-20T00:00:00.000Z");
 const SECOND_PUBLISHED_AT = new Date("2026-11-18T00:00:00.000Z");
 const ARCHIVED_AT = new Date("2025-12-01T00:00:00.000Z");
@@ -516,6 +519,12 @@ async function main() {
     update: { name: "E2E 示例作者", role: "AUTHOR" },
     create: { email: AUTHOR_EMAIL, name: "E2E 示例作者", role: "AUTHOR", passwordHash: null },
     select: { id: true },
+  });
+
+  await prisma.user.upsert({
+    where: { email: LEARNER_EMAIL },
+    update: { name: "E2E 学习者", role: "READER", status: "ACTIVE", passwordHash: await hashPassword(LEARNER_PASSWORD) },
+    create: { email: LEARNER_EMAIL, name: "E2E 学习者", role: "READER", status: "ACTIVE", passwordHash: await hashPassword(LEARNER_PASSWORD) },
   });
 
   const engineering = await prisma.category.upsert({

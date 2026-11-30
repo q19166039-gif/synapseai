@@ -1,7 +1,7 @@
 import { redirect } from "next/navigation";
 import { LoginForm } from "@/components/auth/login-form";
 import { getCsrfToken } from "@/server/auth/csrf";
-import { safeAdminNext } from "@/server/auth/redirect";
+import { safeLoginNext } from "@/server/auth/redirect";
 import { getCurrentSession } from "@/server/auth/session";
 
 export const dynamic = "force-dynamic";
@@ -13,7 +13,7 @@ export default async function LoginPage({
   searchParams: Promise<{ next?: string | string[] }>;
 }) {
   const params = await searchParams;
-  const next = safeAdminNext(typeof params.next === "string" ? params.next : null);
+  const next = safeLoginNext(typeof params.next === "string" ? params.next : null);
   const session = await getCurrentSession();
   if (session) redirect(next);
   const csrfToken = await getCsrfToken();

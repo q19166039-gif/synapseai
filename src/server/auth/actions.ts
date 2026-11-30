@@ -22,7 +22,7 @@ import {
 import { validatePasswordPolicy, verifyPassword } from "./password";
 import { hashPasswordBounded } from "./hash-budget";
 import { changePasswordAndRotateSession } from "./password-change";
-import { safeAdminNext } from "./redirect";
+import { safeLoginNext } from "./redirect";
 import {
   clearSessionCookie,
   getSessionToken,
@@ -46,7 +46,7 @@ const GENERIC_LOGIN_ERROR = "邮箱或密码错误";
 const THROTTLED_ERROR = "登录尝试过于频繁，请稍后再试";
 
 export async function loginAction(_prev: AuthActionState, formData: FormData): Promise<AuthActionState> {
-  const next = safeAdminNext(String(formData.get("next") ?? ""));
+  const next = safeLoginNext(String(formData.get("next") ?? ""));
   const email = normalizeEmail(String(formData.get("email") ?? ""));
   const password = String(formData.get("password") ?? "");
   if (!email || email.length > 254 || !password || password.length > 128) {

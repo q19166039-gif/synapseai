@@ -184,7 +184,17 @@ test("判题接口隔离答案、拒绝非法输入并限制滥用", async ({ pa
   });
   expect(publishPayload.status).toBe(200);
   expect(publishPayload.body).toMatchObject({ ok: true, correct: true, version: expect.any(Number), submittedAt: expect.any(String) });
-  expect(Object.keys(publishPayload.body).sort()).toEqual(["correct", "explanationHtml", "ok", "submittedAt", "version"]);
+  expect(Object.keys(publishPayload.body).sort()).toEqual([
+    "authenticated",
+    "correct",
+    "explanationHtml",
+    "ok",
+    "persisted",
+    "replayed",
+    "submittedAt",
+    "version",
+  ]);
+  expect(publishPayload.body).toMatchObject({ authenticated: false, persisted: false, replayed: false });
   expect(JSON.stringify(publishPayload.body)).not.toContain("isCorrect");
   expect(JSON.stringify(publishPayload.body)).not.toContain("answerData");
 

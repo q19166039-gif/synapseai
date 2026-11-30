@@ -976,6 +976,7 @@ jobs:
             "appDigest": "${{ steps.build-app.outputs.digest }}",
             "migrateImage": "ghcr.io/${GITHUB_REPOSITORY}:${GITHUB_SHA}-migrate",
             "migrateDigest": "${{ steps.build-migrate.outputs.digest }}",
+            "rolesSqlSha256": "$(sha256sum scripts/postgres/roles.sql | awk '{print $1}')",
             "ciRunUrl": "${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}"
           }
           EOF

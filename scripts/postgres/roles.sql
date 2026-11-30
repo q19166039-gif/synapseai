@@ -68,11 +68,30 @@ DO $$
 DECLARE
   t text;
   business_tables text[] := ARRAY['users', 'sessions', 'posts', 'categories', 'tags', 'post_tags', 'login_attempts', 'courses', 'course_sections', 'lessons', 'exercises', 'exercise_choices', 'lesson_exercises'];
+  mutable_learning_tables text[] := ARRAY['learning_progress', 'wrong_answers'];
+  append_only_learning_tables text[] := ARRAY['exercise_attempts'];
 BEGIN
   FOREACH t IN ARRAY business_tables LOOP
     IF to_regclass('public.' || t) IS NOT NULL THEN
       EXECUTE format('REVOKE ALL ON TABLE public.%I FROM synapseai_app', t);
       EXECUTE format('GRANT SELECT, INSERT, UPDATE, DELETE ON TABLE public.%I TO synapseai_app', t);
+    END IF;
+  END LOOP;
+
+  -- 学习进度与错题：可读、可新增、可更新；不授予 DELETE。
+  -- 用户删除时的级联由数据库外键在表所有者权限下完成，应用账户不需要 DELETE。
+  FOREACH t IN ARRAY mutable_learning_tables LOOP
+    IF to_regclass('public.' || t) IS NOT NULL THEN
+      EXECUTE format('REVOKE ALL ON TABLE public.%I FROM synapseai_app', t);
+      EXECUTE format('GRANT SELECT, INSERT, UPDATE ON TABLE public.%I TO synapseai_app', t);
+    END IF;
+  END LOOP;
+
+  -- 答题记录：只允许追加与读取，明确禁止 UPDATE/DELETE，保证历史快照不可变。
+  FOREACH t IN ARRAY append_only_learning_tables LOOP
+    IF to_regclass('public.' || t) IS NOT NULL THEN
+      EXECUTE format('REVOKE ALL ON TABLE public.%I FROM synapseai_app', t);
+      EXECUTE format('GRANT SELECT, INSERT ON TABLE public.%I TO synapseai_app', t);
     END IF;
   END LOOP;
 

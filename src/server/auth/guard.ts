@@ -38,3 +38,17 @@ export async function requireAdminAction(): Promise<SessionRecord> {
   if (session.user.role !== UserRole.ADMIN) throw new AuthError("FORBIDDEN", "无权访问", 403);
   return session;
 }
+
+/** 学习者页面守卫：未登录跳登录页并返回原页面；不要求 ADMIN 角色。 */
+export async function requireLearnerPage(nextPath: string): Promise<SessionRecord> {
+  const session = await getCurrentSession();
+  if (!session) redirect(`/login?next=${encodeURIComponent(nextPath)}`);
+  return session;
+}
+
+/** 学习者 Server Action 守卫：只接受当前有效会话；用户 ID 永远来自会话。 */
+export async function requireLearnerAction(): Promise<SessionRecord> {
+  const session = await getCurrentSession();
+  if (!session) throw new AuthError("UNAUTHENTICATED", "请先登录", 401);
+  return session;
+}

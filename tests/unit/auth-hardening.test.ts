@@ -10,7 +10,7 @@ import {
   verifyPassword,
 } from "@/server/auth/password";
 import { hashPasswordBounded } from "@/server/auth/hash-budget";
-import { safeAdminNext } from "@/server/auth/redirect";
+import { safeAdminNext, safeLoginNext } from "@/server/auth/redirect";
 import {
   MAX_HASH_CONCURRENCY,
   LOGIN_GLOBAL_MAX,
@@ -125,6 +125,22 @@ describe("登录后跳转（A10）", () => {
     ["/admin#fragment", "/admin"],
   ])("%s -> %s", (input, output) => {
     expect(safeAdminNext(input)).toBe(output);
+  });
+
+  it.each([
+    ["/learn/me", "/learn/me"],
+    ["/learn/me/wrong-answers?course=x", "/learn/me/wrong-answers?course=x"],
+    ["/learn/sample-course/sample-lesson", "/learn/sample-course/sample-lesson"],
+    ["/learn", "/learn"],
+    ["/learn/../admin", "/admin"],
+    ["/learning", "/admin"],
+    ["/learn/%2e%2e/admin", "/admin"],
+    ["//evil.example/learn/me", "/admin"],
+    ["https://evil.example/learn/me", "/admin"],
+    ["/admin/account", "/admin/account"],
+    ["/posts", "/admin"],
+  ])("learner next %s -> %s", (input, output) => {
+    expect(safeLoginNext(input)).toBe(output);
   });
 });
 
