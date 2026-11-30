@@ -1,0 +1,2 @@
+[deploy] 校验 synapseai_app 对 0005 三张表的权限边界
+service "postgres" is not running

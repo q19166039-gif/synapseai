@@ -1,0 +1,35 @@
+{
+  "status": "FAILED",
+  "stage": "db-privileges",
+  "detail": "部署失败（exit=1，迁移状态=error）",
+  "target": {
+    "app": {
+      "ref": "ref",
+      "digest": "src"
+    },
+    "migrate": {
+      "ref": "mig",
+      "digest": "mdig"
+    },
+    "commit": "4830f0284ab8020c5b04f010102a4a0e9613a6e8"
+  },
+  "running": {
+    "app": {
+      "ref": "",
+      "imageId": ""
+    },
+    "appIsTarget": false
+  },
+  "migration": {
+    "status": "error"
+  },
+  "app": {
+    "ref": "ref",
+    "digest": "src"
+  },
+  "migrate": {
+    "ref": "mig",
+    "digest": "mdig"
+  },
+  "updatedAt": "2026-11-30T04:16:33Z"
+}

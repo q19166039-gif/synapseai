@@ -1,0 +1,5 @@
+f11cca389b1aa5b52e2a9e51e8a380d56fc89cf827ea7eb69f600f3e02cd03ae  /opt/synapseai/scripts/deploy.sh
+9512bade91298821221da1dd07afcd175bd6aca9487d249b97b4e9a9fbc59084  /opt/synapseai/state/deploy-state.json
+c3007f80496edcc90844ef7d5b73fcc1a24b483c52f41a071b77580df507f44b  /opt/synapseai/state/release.json
+d0c9cfee1e3ccbfed7d3a71f749769c70d98dcb7e9c2cef13cf327dd508cf7aa  /opt/synapseai/scripts/postgres/roles.sql
+20

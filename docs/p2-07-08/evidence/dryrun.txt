@@ -1,0 +1,14 @@
+[deploy] 部署锁已获取：/tmp/p2-07-dryrun/deploy.lock（owner=new, mode=600）
+[deploy] 应用镜像: ghcr.io/q19166039-gif/synapseai:4830f0284ab8020c5b04f010102a4a0e9613a6e8 (tag)
+[deploy] 迁移镜像: ghcr.io/q19166039-gif/synapseai:4830f0284ab8020c5b04f010102a4a0e9613a6e8-migrate (tag)
+[deploy] 应用 digest: sha256:e7c8749d9ad64955c636170255041eae28f41016e8512d69880472e4d9c128af
+[deploy] 迁移 digest: sha256:8245c0cb42f736c7a94724d0a68e4b189487f0e3dfb912cc8cd9697437eee107
+[deploy] 发布清单校验通过：/tmp/p2-07-dryrun/manifest.json（CI=https://github.com/q19166039-gif/synapseai/actions/runs/46340599637）
+[deploy] CI 运行（来自发布清单 artifact）: https://github.com/q19166039-gif/synapseai/actions/runs/46340599637
+[deploy] 部署副本 roles.sql sha256=d0c9cfee1e3ccbfed7d3a71f749769c70d98dcb7e9c2cef13cf327dd508cf7aa
+[deploy-gate] PASS: 10 个部署脚本与 manifest 4830f0284ab8020c5b04f010102a4a0e9613a6e8 一致
+[deploy] 部署前版本: 未记录 
+[deploy] dry-run：校验全部通过，未做任何变更（不写 deploy-state / images.env / release.json）
+[deploy]   计划应用镜像: ghcr.io/q19166039-gif/synapseai:4830f0284ab8020c5b04f010102a4a0e9613a6e8 (sha256:e7c8749d9ad64955c636170255041eae28f41016e8512d69880472e4d9c128af)
+[deploy]   计划迁移镜像: ghcr.io/q19166039-gif/synapseai:4830f0284ab8020c5b04f010102a4a0e9613a6e8-migrate (sha256:8245c0cb42f736c7a94724d0a68e4b189487f0e3dfb912cc8cd9697437eee107)
+[deploy]   计划 commit  : 4830f0284ab8020c5b04f010102a4a0e9613a6e8
