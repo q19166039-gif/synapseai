@@ -290,7 +290,7 @@ jobs:
           sudo apt-get update && sudo apt-get install -y shellcheck
           shellcheck -S warning -x \
             scripts/lib.sh scripts/deploy.sh scripts/rollback.sh scripts/recover.sh scripts/backup.sh scripts/restore.sh \
-            scripts/db-bootstrap-roles.sh scripts/db-restore-drill.sh
+            scripts/check-deploy-scripts.sh scripts/db-bootstrap-roles.sh scripts/db-restore-drill.sh
           for f in scripts/*.sh; do bash -n "$f"; done
           command -v actionlint >/dev/null || true
 
@@ -589,7 +589,7 @@ jobs:
           ./scripts/recover.sh --dry-run --test-mode
           sha256sum state/release.json state/images.env state/deploy-state.json > /tmp/state-after.txt
           diff -u /tmp/state-before.txt /tmp/state-after.txt && echo "OK：dry-run 未改动 release/images.env/deploy-state"
-      - name: 场景 2c｜recover.sh 重建应用后状态仍与正式版本一致
+      - name: 场景 2d｜recover.sh 重建应用后状态仍与正式版本一致
         run: |
           set -euo pipefail
           docker compose -f compose.prod.yaml --env-file .env --env-file state/images.env rm -f app
@@ -605,6 +605,40 @@ jobs:
           assert st["target"]["commit"] == cur["commit"], (st, cur)
           print("OK：recover 重建后 target/digest/commit 与 release.json 一致")
           PY
+      - name: 场景 2c｜发布清单部署脚本哈希门禁（漂移必须拒绝）
+        run: |
+          set -euo pipefail
+          python3 - <<'PY' > /tmp/scripts-manifest.json
+          import hashlib, json
+          paths = [
+            "scripts/deploy.sh", "scripts/lib.sh", "scripts/check-deploy-scripts.sh",
+            "scripts/assert-db-roles.sh", "scripts/db-bootstrap-roles.sh",
+            "scripts/backup.sh", "scripts/rollback.sh", "scripts/recover.sh",
+            "scripts/restore.sh", "scripts/monitor.sh",
+          ]
+          sha = {p: hashlib.sha256(open(p, "rb").read()).hexdigest() for p in paths}
+          json.dump({"commit": "a" * 40, "deployScriptsVersion": "a" * 40,
+                     "deployScriptsSha256": sha}, open("/tmp/scripts-manifest.json", "w"))
+          PY
+          ./scripts/check-deploy-scripts.sh /tmp/scripts-manifest.json
+          cp scripts/backup.sh /tmp/backup.sh.gate
+          printf '\n# isolated drift\n' >> scripts/backup.sh
+          if ./scripts/check-deploy-scripts.sh /tmp/scripts-manifest.json >/tmp/gate.log 2>&1; then
+            echo "失败：脚本漂移竟然通过"; exit 1
+          fi
+          grep -q '脚本哈希漂移' /tmp/gate.log
+          cp /tmp/backup.sh.gate scripts/backup.sh
+          python3 - <<'PY'
+          import json
+          m = json.load(open("/tmp/scripts-manifest.json"))
+          m["deployScriptsVersion"] = "b" * 40
+          json.dump(m, open("/tmp/scripts-manifest-version.json", "w"))
+          PY
+          if ./scripts/check-deploy-scripts.sh /tmp/scripts-manifest-version.json >/tmp/gate-version.log 2>&1; then
+            echo "失败：脚本版本不一致竟然通过"; exit 1
+          fi
+          grep -q 'deployScriptsVersion 与 commit 不一致' /tmp/gate-version.log
+          echo "OK：部署脚本哈希漂移与版本不一致均被拒绝"
       - name: 场景 3｜错误镜像引用必须拒绝
         run: |
           set -euo pipefail
@@ -969,17 +1003,45 @@ jobs:
       - name: 发布记录（commit / digest / 本次 CI 运行地址）
         run: |
           set -euo pipefail
-          cat > release-manifest.json <<EOF
-          {
-            "commit": "${GITHUB_SHA}",
-            "appImage": "ghcr.io/${GITHUB_REPOSITORY}:${GITHUB_SHA}",
-            "appDigest": "${{ steps.build-app.outputs.digest }}",
-            "migrateImage": "ghcr.io/${GITHUB_REPOSITORY}:${GITHUB_SHA}-migrate",
-            "migrateDigest": "${{ steps.build-migrate.outputs.digest }}",
-            "rolesSqlSha256": "$(sha256sum scripts/postgres/roles.sql | awk '{print $1}')",
-            "ciRunUrl": "${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}"
+          APP_DIGEST="${{ steps.build-app.outputs.digest }}" \
+          MIGRATE_DIGEST="${{ steps.build-migrate.outputs.digest }}" \
+          python3 - <<'PY'
+          import hashlib
+          import json
+          import os
+
+          scripts = [
+              "scripts/deploy.sh",
+              "scripts/lib.sh",
+              "scripts/check-deploy-scripts.sh",
+              "scripts/assert-db-roles.sh",
+              "scripts/db-bootstrap-roles.sh",
+              "scripts/backup.sh",
+              "scripts/rollback.sh",
+              "scripts/recover.sh",
+              "scripts/restore.sh",
+              "scripts/monitor.sh",
+          ]
+          sha = {}
+          for path in scripts:
+              with open(path, "rb") as fh:
+                  sha[path] = hashlib.sha256(fh.read()).hexdigest()
+          commit = os.environ["GITHUB_SHA"]
+          manifest = {
+              "commit": commit,
+              "appImage": f"ghcr.io/{os.environ['GITHUB_REPOSITORY']}:{commit}",
+              "appDigest": os.environ["APP_DIGEST"],
+              "migrateImage": f"ghcr.io/{os.environ['GITHUB_REPOSITORY']}:{commit}-migrate",
+              "migrateDigest": os.environ["MIGRATE_DIGEST"],
+              "rolesSqlSha256": hashlib.sha256(open("scripts/postgres/roles.sql", "rb").read()).hexdigest(),
+              "deployScriptsVersion": commit,
+              "deployScriptsSha256": sha,
+              "ciRunUrl": f"{os.environ['GITHUB_SERVER_URL']}/{os.environ['GITHUB_REPOSITORY']}/actions/runs/{os.environ['GITHUB_RUN_ID']}",
           }
-          EOF
+          with open("release-manifest.json", "w", encoding="utf-8") as fh:
+              json.dump(manifest, fh, indent=2, sort_keys=True)
+              fh.write("\n")
+          PY
           cat release-manifest.json
           {
             echo "### 镜像发布记录"

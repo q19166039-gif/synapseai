@@ -151,6 +151,15 @@ if [ -n "$MANIFEST" ]; then
   fi
 fi
 
+# --- 2c. 部署脚本版本/哈希门禁 ---
+# 发布清单绑定该 commit 的部署脚本哈希；任何 deploy/lib/assert/备份/回滚脚本
+# 漂移都在这里失败，禁止在脚本版本不一致时宣告部署成功。
+if [ -n "$MANIFEST" ]; then
+  FAIL_STAGE="deploy-scripts"
+  ./scripts/check-deploy-scripts.sh "$MANIFEST" \
+    || die "部署脚本版本/哈希校验失败：请先按发布流程同步 /opt/synapseai/scripts"
+fi
+
 # --- 3. 整个事务内固定镜像变量（R10/R12/R19）---
 # 目标镜像只通过当前进程环境变量传递给 compose，**验收前不写 images.env**：
 # 一旦写入，宿主机重启或后续手工 `compose up` 就会把未验收的镜像当成正式版本。
